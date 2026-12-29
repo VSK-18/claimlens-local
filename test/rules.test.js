@@ -5,7 +5,7 @@ const { findFlags, extractClaims, claimStatus, RULES } = require('../engine.js')
 // For each rule: sentences that should show the sign, and sentences that should not.
 const CASES = {
   number: {
-    yes: ['Memory improved by 40%', 'Prices doubled', 'It affects 2 million people', 'The plan cost $5'],
+    yes: ['Memory improved by 40%', 'Prices doubled', 'It affects 2 million people', 'The plan cost $5', 'The soldiers march 20 miles', 'They march 10,000 steps'],
     no: ['The law starts on October 1', 'It opened in 2019', 'COVID-19 is a disease', 'Vitamin B12 is a vitamin']
   },
   'vague-source': {
@@ -17,8 +17,8 @@ const CASES = {
     no: ['The shop is in Paris', 'She works at the clinic']
   },
   date: {
-    yes: ['The law starts on October 1', 'It opened in 2019', 'Published 2026-05-01', 'It ends 3 March 2027'],
-    no: ['It affects 2 million people', 'You may win a prize']
+    yes: ['The law starts on October 1', 'It opened in 2019', 'Published 2026-05-01', 'It ends 3 March 2027', 'It starts on March 20', 'It starts on march 20', 'It ended on March 20,2026', 'It ends 20 March 2026', 'The shop opened in March'],
+    no: ['It affects 2 million people', 'You may win a prize', 'The soldiers march 20 miles', 'They march 10,000 steps']
   },
   absolute: {
     yes: ['It is safe for everyone', 'Prices will never rise', 'All vaccines are tested', 'It is 100% safe'],

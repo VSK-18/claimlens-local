@@ -10,6 +10,26 @@ test('splits sentences but keeps decimals, web addresses and quotes whole', () =
   assert.deepEqual(splitSentences('First line\nSecond line'), ['First line', 'Second line']);
 });
 
+test('a claim keeps its outer quote mark when the partner is inside, and loses both when all of it is quoted', () => {
+  const claim = text => extractClaims(text).claims.map(item => item.text);
+  for (const [text, shown] of [
+    ['"I never said that," the mayor told reporters.', '"I never said that," the mayor told reporters'],
+    ['The mayor said "I never said that."', 'The mayor said "I never said that"'],
+    ['“I never said that,” the mayor told reporters.', '“I never said that,” the mayor told reporters'],
+    ['The mayor said “I never said that.”', 'The mayor said “I never said that”'],
+    ["'I never said that,' the mayor told reporters.", "'I never said that,' the mayor told reporters"],
+    ['The mayor said ‘I never said that.’', 'The mayor said ‘I never said that’'],
+    ['"I never said that," he told us, "or did that."', '"I never said that," he told us, "or did that"'],
+    ['The mayor said "The word \'never\' was wrong."', 'The mayor said "The word \'never\' was wrong"'],
+    ['• "I never said that," the mayor told reporters.', '"I never said that," the mayor told reporters'],
+    ['"The bridge closed today."', 'The bridge closed today'],
+    ['“The bridge closed today.”', 'The bridge closed today'],
+    ['"The bridge closed today".', 'The bridge closed today'],
+    ['"The mayor called the bridge "unsafe" today."', 'The mayor called the bridge "unsafe" today'],
+    ["'The workers' pay didn't rise.'", "The workers' pay didn't rise"]
+  ]) assert.deepEqual(claim(text), [shown]);
+});
+
 test('a Unicode ellipsis ends a sentence unless followed by lowercase text', () => {
   assert.deepEqual(splitSentences('Prices rose sharply… The bank acted quickly.'), ['Prices rose sharply…', 'The bank acted quickly.']);
   assert.deepEqual(splitSentences('He waited… and then left.'), ['He waited… and then left.']);

@@ -90,10 +90,39 @@
   const TRAILING_TAGS = new RegExp(String.raw`(?:[\s,;:–—-]{1,5}${TAG})+(?=[.!?…"”’']*$)`, 'u');
   const INNER_HASHTAG = /(^|[\s"“‘'(\[])#(?=[\p{N}_]*\p{L})/gu;
 
+  // The quote marks in the text that have no partner: those closed but not opened, and those opened but not closed.
+  // A straight mark opens after a space and closes before one. An apostrophe, as in "workers' pay", is not a quote mark.
+  function unpairedQuotes(text) {
+    const open = [];
+    const closed = [];
+    for (const { 0: mark, index } of text.matchAll(/["“”'‘’]/g)) {
+      const before = text[index - 1] || ' ';
+      const after = text[index + 1] || ' ';
+      const single = /['‘’]/.test(mark);
+      const kind = single ? "'" : '"';
+      if (/[“‘]/.test(mark) || (/["']/.test(mark) && /[\s(\[—–-]/.test(before) && /\S/.test(after))) {
+        if (!(single && /\d/.test(after))) open.push(kind);
+      } else if (/[^\p{L}\p{N}]/u.test(after) && !(single && /s/i.test(before))) {
+        const at = open.lastIndexOf(kind);
+        if (at < 0) closed.push(kind); else open.splice(at);
+      }
+    }
+    return { open, closed };
+  }
+
   function cleanClaim(sentence) {
-    const text = sentence.replace(LINK, '').replace(LEADING, '').replace(TRAILING_TAGS, '')
-      .replace(/[\s"”’')\]]+$/, '').replace(INNER_HASHTAG, '$1');
-    return ABBREVIATION.test(text) ? text : text.replace(/[.…]+$/, '');
+    const linkless = sentence.replace(LINK, '');
+    const start = linkless.replace(LEADING, '');
+    const main = start.replace(TRAILING_TAGS, '');
+    const inside = main.replace(/(?:[\s"”’')\]]+|["”’']+[.…]+)$/, '');
+    const words = inside.replace(INNER_HASHTAG, '$1');
+    const text = ABBREVIATION.test(words) ? words : words.replace(/[.…]+$/, '');
+    // Keep an outer quote mark when its partner is still in the text.
+    const { open, closed } = unpairedQuotes(inside);
+    const keep = (marks, partners) => [...marks].filter(mark => partners.includes(/['‘’]/.test(mark) ? "'" : '"')).join('');
+    const opening = linkless.slice(0, linkless.length - start.length).match(/["“‘']*$/)[0];
+    const closing = main.slice(inside.length).match(/^["”’']*/)[0];
+    return keep(opening, closed) + text + keep(closing, open);
   }
 
   const SEARCHES = new Map(RULES.map(rule => [rule, rule.patterns.map(pattern => new RegExp(pattern.source, pattern.flags + 'g'))]));

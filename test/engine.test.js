@@ -233,6 +233,21 @@ test('ignores navigation prompts without dropping claims about reader activity',
   assert.equal(result.skipped, 0);
 });
 
+test('ignores bylines, photo credits and publication dates without dropping claims that start like them', () => {
+  const credits = [
+    'By John Smith | Dec 30, 2026', 'By Jane Doe, Staff Writer', 'By José de la Cruz and Mary-Jane O’Neil', 'By John Smith, Jane Doe and Ann Lee, senior health reporter',
+    'Photo: John Smith/AP', 'Image: Getty Images', 'Photo credit: Jane Doe via Reuters',
+    'Published December 30, 2026', 'Last updated: 30 Dec 2026, 10:15 GMT'
+  ];
+  const facts = [
+    'By 2030 the city will ban cars', 'By Monday the city had banned cars', 'By January 2027 the bridge will close', 'By Friday, Paris had banned cars', 'By Friday Paris Banned Cars',
+    'Photo editing changes how people see news', 'Photo: The bridge collapsed after the storm',
+    'Published December 30, 2026, the report says crime fell', 'Published studies link coffee to better sleep'
+  ];
+  for (const line of credits) assert.deepEqual(extractClaims(line).claims, [], line);
+  for (const line of facts) assert.deepEqual(extractClaims(line).claims.map(claim => claim.text), [line]);
+});
+
 test('text mostly in another writing system is not English', () => {
   for (const text of [
     '新研究證明咖啡有效。', '新研究證明 iPhone 有效。', '新しい研究でコーヒーの効果が証明された。', '새로운 연구가 커피의 효과를 증명했다.',

@@ -48,13 +48,16 @@ const CASES = {
       'Delays ARE LINKED TO traffic', 'Rain was associated with lower turnout', 'Closures were tied to flooding',
       'Noise may be linked to stress', 'Long commutes have been associated with fatigue',
       'Coffee is strongly linked to cancer', 'Sleep is closely tied to memory',
-      'Headaches are often linked to stress', 'Diet is directly associated with health'
+      'Headaches are often linked to stress', 'Diet is directly associated with health',
+      'Smoking kills people', 'Wind turbines kill birds', 'Cold showers trigger headaches', 'Heat waves still kill people'
     ],
     no: [
       'The shop is in Paris', 'She works at the clinic',
       'The page linked to the report', 'She tied the boat to the dock', 'They associated the song with summer',
       'This linked to the report', 'The bundle is tied together',
-      'Coffee is loosely linked to cancer', 'Coffee is not linked to cancer'
+      'Coffee is loosely linked to cancer', 'Coffee is not linked to cancer',
+      'The price increase was small', 'The lower floor is closed', 'He pulled the trigger', 'They raise money for charity',
+      'The lions kill was found', 'This trigger warning is new', 'The guns trigger is stiff', 'The games kill time'
     ]
   },
   date: {
@@ -98,6 +101,11 @@ const CASES = {
   },
   recency: {
     yes: [
+      'BREAKING: Mayor resigns',
+      'Breaking news: Mayor resigns',
+      'Breaking news from the capital',
+      'Breaking — Mayor resigns',
+      'She was breaking the record yesterday',
       'The latest rules are strict',
       'It was announced yesterday',
       'A new study was published',
@@ -121,6 +129,10 @@ const CASES = {
       'The event happened one year ago'
     ],
     no: [
+      'He is breaking the record',
+      'She was caught breaking the law',
+      'Breaking up is hard for teens',
+      'A record-breaking newspaper run',
       'It opened in 2019',
       'She bought new shoes',
       'The shop is closed on Mondays',

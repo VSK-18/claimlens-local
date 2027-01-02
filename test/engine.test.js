@@ -1,13 +1,71 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const { extractClaims, notEnglish, findMatches, findFlags, splitSentences, keywords, claimStatus, searchLinks, webAddress, toMarkdown, MAX_CLAIMS } = require('../engine.js');
+const { compareTexts, extractClaims, notEnglish, findMatches, findFlags, splitSentences, keywords, claimStatus, searchLinks, webAddress, toMarkdown, toLinkData, fromLinkData, toBackup, fromBackup, reportsToAdd, MAX_CLAIMS, MAX_MORE, MAX_LINK_DATA, MAX_BACKUP } = require('../engine.js');
 
 const claimWith = (...relationships) => ({ text: 'x', flags: [], evidence: relationships.map(relationship => ({ title: 't', relationship })) });
+
+test('keeps titles and institutions with their abbreviations', () => {
+  for (const text of [
+    'He met the U.S. President.',
+    'The U.S. Senate passed the bill.',
+    'The U.K. Government cut 500 jobs.',
+    'The firm Acme Inc. Chief John Smith resigned.',
+    'The U.S. House voted today.',
+    'The U.N. Secretary General arrived.',
+    'She joined the U.S. Navy.',
+    'The U.S. Supreme Court heard the appeal.',
+    'The U.K. Parliament met yesterday.',
+    'The U.S. Department of Labor issued a report.'
+  ]) {
+    assert.deepEqual(splitSentences(text), [text]);
+    assert.deepEqual(extractClaims(text).claims.map(claim => claim.text), [text.slice(0, -1)]);
+  }
+});
+
+test('a capital after an abbreviation can still start a sentence', () => {
+  for (const [first, next] of [
+    ['She moved to the U.S.', 'People were surprised.'],
+    ['The shop closes at 5 p.m.', 'Nobody came to the sale.'],
+    ['They left the U.K.', 'London was quiet.'],
+    ['We flew to the U.S.', 'President Jones stayed home.'],
+    ['They live in the U.S.', 'Government spending rose.'],
+    ['She called Acme Inc.', 'Nobody answered.'],
+    ['He joined the U.N.', 'His family moved.'],
+    ['She visited the U.S.', 'Monday was sunny.'],
+    ['The vote ended at 9 a.m.', 'Senate leaders left.'],
+    ['We sold the firm to Elm Ltd.', 'It closed soon after.']
+  ]) {
+    assert.deepEqual(splitSentences(first + ' ' + next), [first, next]);
+  }
+});
 
 test('splits sentences but keeps decimals, web addresses and quotes whole', () => {
   assert.deepEqual(splitSentences('It rose 3.5 percent. See example.com for more!'), ['It rose 3.5 percent.', 'See example.com for more!']);
   assert.deepEqual(splitSentences('He said "prices will rise." People were surprised.'), ['He said "prices will rise."', 'People were surprised.']);
   assert.deepEqual(splitSentences('First line\nSecond line'), ['First line', 'Second line']);
+  for (const separator of ['\r', '\r\n', '\u2028', '\u2029']) {
+    assert.deepEqual(splitSentences('First line' + separator + 'Second line'), ['First line', 'Second line']);
+  }
+});
+
+test('a claim keeps its outer quote mark when the partner is inside, and loses both when all of it is quoted', () => {
+  const claim = text => extractClaims(text).claims.map(item => item.text);
+  for (const [text, shown] of [
+    ['"I never said that," the mayor told reporters.', '"I never said that," the mayor told reporters'],
+    ['The mayor said "I never said that."', 'The mayor said "I never said that"'],
+    ['“I never said that,” the mayor told reporters.', '“I never said that,” the mayor told reporters'],
+    ['The mayor said “I never said that.”', 'The mayor said “I never said that”'],
+    ["'I never said that,' the mayor told reporters.", "'I never said that,' the mayor told reporters"],
+    ['The mayor said ‘I never said that.’', 'The mayor said ‘I never said that’'],
+    ['"I never said that," he told us, "or did that."', '"I never said that," he told us, "or did that"'],
+    ['The mayor said "The word \'never\' was wrong."', 'The mayor said "The word \'never\' was wrong"'],
+    ['• "I never said that," the mayor told reporters.', '"I never said that," the mayor told reporters'],
+    ['"The bridge closed today."', 'The bridge closed today'],
+    ['“The bridge closed today.”', 'The bridge closed today'],
+    ['"The bridge closed today".', 'The bridge closed today'],
+    ['"The mayor called the bridge "unsafe" today."', 'The mayor called the bridge "unsafe" today'],
+    ["'The workers' pay didn't rise.'", "The workers' pay didn't rise"]
+  ]) assert.deepEqual(claim(text), [shown]);
 });
 
 test('a Unicode ellipsis ends a sentence unless followed by lowercase text', () => {
@@ -15,6 +73,22 @@ test('a Unicode ellipsis ends a sentence unless followed by lowercase text', () 
   assert.deepEqual(splitSentences('He waited… and then left.'), ['He waited… and then left.']);
   assert.deepEqual(splitSentences('She said "prices rose…" The bank acted quickly.'), ['She said "prices rose…"', 'The bank acted quickly.']);
   assert.deepEqual(extractClaims('Prices rose sharply… The bank acted quickly.').claims.map(claim => claim.text), ['Prices rose sharply', 'The bank acted quickly']);
+});
+
+test('keeps the day or date after a.m. and p.m. in the same sentence', () => {
+  for (const sentence of [
+    'The game starts at 5 p.m. Tuesday',
+    'The meeting is at 9 a.m. Monday in the town hall.',
+    'The shop opens at 9 a.m. Saturdays.',
+    'The vote is at 5 p.m. March 3.',
+    'The vote is at 5 P.M. Sept. 3 in the town hall.'
+  ]) {
+    assert.deepEqual(splitSentences(sentence), [sentence]);
+  }
+  assert.deepEqual(splitSentences('The shop closes at 5 p.m. Nobody came to the sale.'), ['The shop closes at 5 p.m.', 'Nobody came to the sale.']);
+  assert.deepEqual(splitSentences('The shop closes at 5 p.m. May we come earlier?'), ['The shop closes at 5 p.m.', 'May we come earlier?']);
+  assert.deepEqual(splitSentences('He moved to the U.S. Monday was his first day.'), ['He moved to the U.S.', 'Monday was his first day.']);
+  assert.deepEqual(extractClaims('The game starts at 5 p.m. Tuesday').claims.map(claim => claim.text), ['The game starts at 5 p.m. Tuesday']);
 });
 
 test('splits claims at emoji before a capital letter, keeping complete sequences together', () => {
@@ -89,6 +163,44 @@ test('name initials stay together without swallowing a following sentence', () =
 test('skips questions, repeats and very short pieces', () => {
   const { claims } = extractClaims('Do you believe it? The Earth is flat. The Earth is flat. Wow.');
   assert.deepEqual(claims.map(claim => claim.text), ['The Earth is flat']);
+});
+
+test('unwraps embedded claims in familiar question openers', () => {
+  for (const [question, statement] of [
+    ['Did you know that coffee cures cancer?', 'Coffee cures cancer'],
+    ['Did you know 40% of teens skip breakfast?', '40% of teens skip breakfast'],
+    ['Did you know coffee boosts memory?', 'Coffee boosts memory'],
+    ['Did you know exercise improves sleep?', 'Exercise improves sleep'],
+    ['Can you believe insulation reduces energy use?', 'Insulation reduces energy use'],
+    ['Did you know this filter makes water clearer?', 'This filter makes water clearer'],
+    ['Did you know these exercises improve balance?', 'These exercises improve balance'],
+    ['Can you believe these filters make water clearer?', 'These filters make water clearer'],
+    ['Can you believe the mayor banned all cars?', 'The mayor banned all cars'],
+    ['CAN YOU BELIEVE THAT buses were cancelled?', 'Buses were cancelled'],
+    ['"Did you know that the bridge is closed?"', 'The bridge is closed']
+  ]) {
+    assert.deepEqual(extractClaims(question).claims, extractClaims(statement).claims, question);
+  }
+});
+
+test('still skips ordinary questions and does not count an embedded claim twice', () => {
+  for (const question of [
+    'Is coffee bad for you?',
+    'Did you know him?',
+    'Did you know the mayor of this town?',
+    'Did you know where the mayor lives?',
+    'Did you know how coffee boosts memory?',
+    'Can you believe why exercise improves sleep?',
+    'Does insulation reduce energy use?',
+    'Did you know the makes of these cars?',
+    'Can you believe this strange story?',
+    'Can you believe what they did?',
+    'Do you know that the bridge is closed?'
+  ]) assert.deepEqual(extractClaims(question).claims, [], question);
+  assert.deepEqual(
+    extractClaims('Did you know that the bridge is closed? The bridge is closed.').claims.map(claim => claim.text),
+    ['The bridge is closed']
+  );
 });
 
 test('keeps the first wording when only case or sentence endings differ', () => {
@@ -169,10 +281,108 @@ test('search words keep New at the start of a name', () => {
   assert.equal(keywords('New Delhi added bus routes'), 'New Delhi added bus');
 });
 
+test('comparing a post with its source finds changed words, new numbers, lost limits and new signs', () => {
+  const cut = (text, places) => places.map(({ start, end }) => text.slice(start, end));
+  const original = 'Some participants may have improved on one memory test in mice.';
+  const post = 'Participants improved on one memory test by 40%, experts say!';
+  const result = compareTexts(original, post);
+  assert.deepEqual(cut(original, result.removed), ['Some', 'may have', 'in mice']);
+  assert.deepEqual(cut(post, result.added), ['by 40%, experts say']);
+  assert.deepEqual(result.numbers, ['40%']);
+  assert.deepEqual(result.careful, ['some', 'may', 'in mice']);
+  assert.deepEqual(result.signs, findFlags(post).filter(id => !findFlags(original).includes(id)));
+  assert.ok(result.signs.includes('vague-source'));
+});
+
+test('comparison keeps changes beyond floating point precision visible', () => {
+  assert.deepEqual(compareTexts('Code 9007199254740992', 'Code 9007199254740993').numbers, ['9007199254740993']);
+  assert.deepEqual(compareTexts('1.0000000000000001%', '1.0000000000000002%').numbers, ['1.0000000000000002%']);
+  assert.deepEqual(compareTexts('1,200.50 percent', '01200.500%').numbers, []);
+});
+
+test('comparison lists an amount when its size, unit, currency or minus sign changed', () => {
+  for (const [original, post, ...numbers] of [
+    ['It cost $5 million.', 'It cost $5 billion.', '$5 billion'],
+    ['It weighs 5 kg.', 'It weighs 5 tons.', '5 tons'],
+    ['Rent rose $5.', 'Rent rose €5.', '€5'],
+    ['Rent rose $5.', 'Rent rose 5.', '5'],
+    ['Rent rose 5.', 'Rent rose $5.', '$5'],
+    ['Rent rose US$5.', 'Rent rose C$5.', 'C$5'],
+    ['It fell to -5 degrees.', 'It fell to 5 degrees.', '5 degrees'],
+    ['It fell to 5 degrees.', 'It fell to minus 5 degrees.', '-5 degrees'],
+    ['They lost $5.', 'They lost -$5 and $-6.', '-$5', '-$6'],
+    ['It was 5°C.', 'It was 5°F.', '5°F'],
+    ['It rose 5 percent.', 'It rose 5 percentage points.', '5 percentage points'],
+    ['The pipe is 5 m long.', 'The pipe is 5M long.', '5M'],
+    ['It weighs 10-20 kg.', 'It weighs 10-20 tons.', '10 tons', '20 tons'],
+    ['It costs $5-10.', 'It costs €5-10.', '€5', '€10'],
+    ['Two million came.', '2 thousand came.', '2 thousand'],
+    ['It took five days.', 'It took 5 weeks.', '5 weeks'],
+    ['Twenty-five came.', '5 came.', '5'],
+    ['Two came.', 'Three came.'],
+    ['It rose 5 percent.', 'It rose 5.', '5'],
+    ['It rose 4%.', 'It rose 5 percent.', '5%'],
+    ['It weighs 4 kg.', 'It weighs 5\u00a0 kg.', '5 kg'],
+    ['It weighs 5t.', 'It weighs 5 kg.', '5 kg'],
+    ['It cost $5 and 10 people came.', '10 people came.'],
+    ['Bring:\n- 5\n- 6 kg', 'Bring:\n- 4\n- 6 kg', '4']
+  ]) assert.deepEqual(compareTexts(original, post).numbers, numbers, `${original} ${post}`);
+});
+
+test('comparison treats other ways to write the same amount as equal', () => {
+  for (const group of [
+    ['$5 million', '$5m', '$5 m', '$5M', '$5,000,000', 'US$5 million', '5 million dollars', '5,000,000 USD', 'a $5-million deal', 'five million dollars'],
+    ['5 million', '5,000,000', '5M', '5m people'],
+    ['$1.5bn', '$1,500 million', '$1,500,000,000'],
+    ['-5 degrees', '−5 degrees', '–5°', 'minus 5 degrees', '-5°C'],
+    ['-$5', '−$5', '$-5', 'minus 5 dollars'],
+    ['10-20 kg', '10–20 kg', '10 to 20 kg', '10 kg to 20 kg', 'between 10 and 20 kg', '10-20 kilograms'],
+    ['5 to 10 million', '5 million to 10 million', '5,000,000-10,000,000'],
+    ['$5-10', '$5 to $10', 'between $5 and 10'],
+    ['5 kg', '5kg', '5-kg', '5 kilos'],
+    ['£5', '5 pounds', '5 GBP'], ['5 lb', '5 pounds'], ['¥5', '5 yen'], ['¥5', '5 yuan'], ['5 €', '€5', 'EUR 5'],
+    ['5 m', '5m', '5 metres'],
+    ['5 kg', '5'], ['5t', '5 tonnes'], ['Type 5T', 'Type 5'], ['5 km/h', '5 kilometres per hour'],
+    ['On 2026-12-30', '30 12 2026'], ['COVID-19', 'Covid 19'], ['10 minus 5', '10 and 5'], ['The 1990s', '1990']
+  ]) for (const original of group) for (const post of group) assert.deepEqual(compareTexts(original, post).numbers, [], `${original} / ${post}`);
+});
+
+test('comparing ignores case, number style and the month of May', () => {
+  const same = compareTexts('The town of 2,000 people grew by 5 percent.', 'the town of 2000 people grew by 5%');
+  assert.deepEqual(same.numbers, []);
+  assert.deepEqual(compareTexts('Two dogs ran.', '2 dogs ran.').numbers, []);
+  assert.deepEqual(compareTexts('The fair opened in May. May was warm.', 'The fair opened.').careful, []);
+  assert.deepEqual(compareTexts('A small study found it. A small dog ran.', 'It ran.').careful, ['small study']);
+  assert.deepEqual(compareTexts('Tea is hot.', 'TEA is hot!'), { removed: [], added: [], numbers: [], careful: [], signs: [] });
+  assert.deepEqual(compareTexts('Tea may help. It may not.', 'Tea may help.').careful, []);
+});
+
 test('search words still drop new when it describes a study', () => {
   assert.equal(keywords('A new study looked at tea'), 'looked tea');
   assert.equal(keywords('New research looked at tea'), 'looked tea');
   assert.equal(keywords('New Research looked at tea'), 'looked tea');
+});
+
+test('search words keep dotted abbreviations such as U.S. and U.N.', () => {
+  assert.equal(keywords('The U.S. economy grew last year'), 'U.S. economy grew last');
+  assert.equal(keywords('The U.N. sent food to the city'), 'U.N. sent food city');
+  assert.equal(keywords('The U.S.A. economy grew'), 'U.S.A. economy grew');
+});
+
+test('search words do not eat the first letter of a longer dotted component', () => {
+  assert.equal(keywords('The I.B.Market service failed'), 'Market service failed');
+  assert.equal(keywords('Fresh a.bread daily'), 'Fresh bread daily');
+});
+
+test('search words drop a.m., p.m., e.g. and i.e.', () => {
+  assert.equal(keywords('The shop opens at 9 a.m. daily'), 'shop opens daily');
+  assert.equal(keywords('Fruit, e.g. apples, helps memory'), 'Fruit apples helps memory');
+  assert.equal(keywords('It closed at 9 p.m. i.e. late'), 'closed late');
+});
+
+test('a dotted abbreviation still counts as a word in a short claim', () => {
+  assert.deepEqual(extractClaims('U.S. economy grew.').claims.map(claim => claim.text), ['U.S. economy grew']);
+  assert.equal(notEnglish('The U.S. economy grew last year and people said so'), '');
 });
 
 test('status comes only from the sources added', () => {
@@ -319,4 +529,167 @@ test('the signs are the same as the marked words', () => {
   for (const text of ['Experts say it always works', 'Share this now!', 'It opened in 2019', 'A third of adults skip breakfast']) {
     assert.deepEqual([...new Set(findMatches(text).map(match => match.id))].sort(), findFlags(text).sort());
   }
+});
+
+// Packs any value the way toLinkData does, to play someone who writes a link by hand.
+const pack = value => Buffer.from(typeof value === 'string' ? value : JSON.stringify(value)).toString('base64url');
+const linkReport = (changes = {}, source = {}, claim = {}) => ({
+  v: 1, date: '2026-12-30T10:00:00.000Z', sourceUrl: 'https://posts.example/1', isDemo: false, notEnglish: false, pressure: false, skipped: 0,
+  claims: [{ text: 'Experts say it always works', opinion: false, query: 'works', evidence: [{ title: 'Study', url: 'https://a.example/', relationship: 'supports', excerpt: 'Café 😀', ...source }], ...claim }],
+  ...changes
+});
+
+test('a report keeps its claims, sources and statuses through a link', () => {
+  const report = { id: 'a1', title: 'A removed claim. The rest', ...linkReport({ skipped: 2, pressure: true }) };
+  report.claims[0].flags = findFlags(report.claims[0].text);
+  report.claims.push({ text: 'I love it', flags: [], opinion: true, query: '', evidence: [] });
+  const packed = toLinkData(report);
+  assert.match(packed, /^[\w-]+$/);
+  // The title holds the first words of the pasted text, which may include a claim that was removed.
+  assert.doesNotMatch(Buffer.from(packed, 'base64url').toString(), /removed/);
+  const { id, v, title, ...shown } = report;
+  assert.deepEqual(fromLinkData(packed), { ...shown, title: 'Experts say it always works' });
+  assert.equal(toMarkdown(fromLinkData(packed)), toMarkdown(report));
+});
+
+test('an example stays an example through a link', () => {
+  const report = fromLinkData(toLinkData(linkReport({ isDemo: true })));
+  assert.equal(report.isDemo, true);
+  assert.match(toMarkdown(report), /The sources are made up/);
+});
+
+test("someone else's report says so when it is copied again", () => {
+  const report = fromLinkData(toLinkData(linkReport()));
+  assert.doesNotMatch(toMarkdown(report), /someone else/i);
+  assert.match(toMarkdown({ ...report, shared: true }), /^# ClaimLens report\n\nThis is someone else's report, opened from a link\./);
+});
+
+test('a report saved by an older version can be shared', () => {
+  const packed = toLinkData({ date: '2026-12-01T10:00:00.000Z', claims: [{ text: 'It works', flags: [], evidence: [{ title: 't', relationship: 'supports' }] }] });
+  assert.equal(claimStatus(fromLinkData(packed).claims[0]).status, 'SUPPORTED');
+});
+
+test('a link keeps only http and https addresses', () => {
+  for (const url of ['javascript:alert(1)', ' JavaScript:alert(1)', 'data:text/html,<script>alert(1)</script>', 'file:///etc/passwd', 'nothing']) {
+    const report = fromLinkData(pack(linkReport({ sourceUrl: url }, { url })));
+    assert.equal(report.sourceUrl, '');
+    assert.equal(report.claims[0].evidence[0].url, '');
+  }
+});
+
+test('signs and statuses in a link are worked out again, and unknown fields are dropped', () => {
+  const report = fromLinkData(pack(linkReport({ id: 'x', shared: false, unsavedLink: '', title: 'x', skipped: '<b>' }, { extra: 1 }, { flags: ['<img>'], status: 'CONTRADICTED', text: 'Experts say\n# it always works' })));
+  assert.deepEqual(Object.keys(report).sort(), ['claims', 'date', 'isDemo', 'notEnglish', 'pressure', 'skipped', 'sourceUrl', 'title']);
+  assert.deepEqual(Object.keys(report.claims[0]).sort(), ['evidence', 'flags', 'opinion', 'query', 'text']);
+  assert.deepEqual(report.claims[0].flags, findFlags('Experts say # it always works'));
+  assert.equal(report.claims[0].text, 'Experts say # it always works');
+  assert.equal(report.skipped, 0);
+  assert.equal(claimStatus(report.claims[0]).status, 'SUPPORTED');
+});
+
+test('a damaged link or one with the wrong shape gives null', () => {
+  const good = pack(linkReport());
+  assert.ok(fromLinkData(good));
+  const bad = {
+    empty: '', cut: good.slice(0, -9), 'not base64': '%%%', 'not UTF-8': Buffer.from([0xff, 0xfe]).toString('base64url'), 'not JSON': pack('hello'),
+    null: pack('null'), number: pack('1'), 'newer version': pack(linkReport({ v: 2 })), 'no claims': pack(linkReport({ claims: [] })), 'claims as text': pack(linkReport({ claims: 'abc' })),
+    'null claim': pack(linkReport({ claims: [null] })), 'no text': pack(linkReport({}, {}, { text: '  ' })), 'text as a list': pack(linkReport({}, {}, { text: ['a'] })),
+    'no evidence list': pack(linkReport({}, {}, { evidence: undefined })), 'no source name': pack(linkReport({}, { title: '' })), 'key point as an object': pack(linkReport({}, { excerpt: {} })),
+    relationship: pack(linkReport({}, { relationship: 'proves' })), 'inherited relationship': pack(linkReport({}, { relationship: 'toString' })), date: pack(linkReport({ date: 'yesterday' }))
+  };
+  for (const [name, packed] of Object.entries(bad)) assert.equal(fromLinkData(packed), null, name);
+});
+
+test('a report over the limit gets no link, and a link over the limit is not read', () => {
+  const sized = length => linkReport({}, { excerpt: 'a'.repeat(length) });
+  let fits = 20000;
+  while (toLinkData(sized(fits + 1))) fits++;
+  assert.ok(toLinkData(sized(fits)).length <= MAX_LINK_DATA);
+  assert.ok(fromLinkData(toLinkData(sized(fits))));
+  assert.equal(fromLinkData(pack(sized(fits + 10))), null);
+});
+
+const bytesOf = value => new TextEncoder().encode(typeof value === 'string' ? value : JSON.stringify(value));
+const backupOf = (...reports) => bytesOf({ app: 'ClaimLens', v: 1, reports });
+const savedReport = (id, ...changes) => {
+  const { v, ...report } = linkReport(...changes);
+  report.claims.forEach(claim => { claim.flags ??= findFlags(claim.text); });
+  return { id, title: 'A post. With more text', ...report };
+};
+
+test('a backup gives the same reports', () => {
+  const reports = [
+    savedReport('a1', { skipped: 2, pressure: true, notEnglish: true }),
+    // The example has a sign that its text alone does not give.
+    savedReport('a2', { isDemo: true }, {}, { flags: ['number', 'recency'] }),
+    { ...savedReport('a3', { sourceUrl: '' }, { url: '', excerpt: '' }), shared: true },
+    savedReport('a4', { claims: [] }),
+    savedReport('a6', { skipped: 120, more: ['The bridge closed today.', 'A <b>second</b> sentence.'] }),
+    savedReport('a5', {}, { title: '<b>"Quotes" & 😀</b>' }, { opinion: true })
+  ];
+  assert.deepEqual(fromBackup(bytesOf(toBackup(reports))), reports);
+});
+
+test('a report saved by an older version can be restored', () => {
+  const old = { id: 'a1', title: 't', date: '2026-12-01T10:00:00.000Z', claims: [{ text: 'It works', flags: [], evidence: [{ title: 't', relationship: 'supports' }] }] };
+  const [report] = fromBackup(bytesOf(toBackup([old])));
+  assert.equal(claimStatus(report.claims[0]).status, 'SUPPORTED');
+  assert.deepEqual(reportsToAdd([old], [report]), []);
+});
+
+test('a backup keeps only http and https addresses, known signs and known fields', () => {
+  for (const url of ['javascript:alert(1)', ' JavaScript:alert(1)', 'data:text/html,<script>alert(1)</script>', 'file:///etc/passwd']) {
+    const [report] = fromBackup(backupOf({ ...savedReport('a1', { sourceUrl: url, unsavedLink: 'x', extra: 1 }, { url, extra: 1 }, { flags: ['number', '<img>', 'number'], status: 'SUPPORTED' }) }));
+    assert.equal(report.sourceUrl, '');
+    assert.equal(report.claims[0].evidence[0].url, '');
+    assert.deepEqual(report.claims[0].flags, ['number']);
+    assert.deepEqual(Object.keys(report).sort(), ['claims', 'date', 'id', 'isDemo', 'notEnglish', 'pressure', 'skipped', 'sourceUrl', 'title']);
+    assert.deepEqual(Object.keys(report.claims[0]).sort(), ['evidence', 'flags', 'opinion', 'query', 'text']);
+    assert.deepEqual(Object.keys(report.claims[0].evidence[0]).sort(), ['excerpt', 'relationship', 'title', 'url']);
+  }
+});
+
+test('a damaged backup gives null, even if only one report is damaged', () => {
+  const good = savedReport('a1');
+  assert.equal(fromBackup(backupOf(good, good)).length, 2);
+  const bad = {
+    empty: bytesOf(''), cut: backupOf(good).slice(0, -9), 'not UTF-8': new Uint8Array([0xff, 0xfe]), null: bytesOf('null'), list: bytesOf([good]),
+    'another app': bytesOf({ app: 'Other', v: 1, reports: [good] }), 'newer version': bytesOf({ app: 'ClaimLens', v: 2, reports: [good] }), 'no list': bytesOf({ app: 'ClaimLens', v: 1, reports: 'abc' }),
+    'null report': backupOf(good, null), 'no id': backupOf(savedReport(undefined)), 'number as id': backupOf(savedReport(5)), 'HTML in the id': backupOf(savedReport('"><img src=x>')), 'long id': backupOf(savedReport('a'.repeat(65))),
+    'title as an object': backupOf({ ...good, title: {} }), date: backupOf(savedReport('a1', { date: 'yesterday' })), 'no claims list': backupOf(savedReport('a1', { claims: [] }), { ...good, claims: undefined }),
+    'left-out sentences as text': backupOf(savedReport('a1', { more: 'abc' })), 'an empty left-out sentence': backupOf(savedReport('a1', { more: [' '] })), 'an object as left-out sentence': backupOf(savedReport('a1', { more: [{}] })),
+    'too many left-out sentences': backupOf(savedReport('a1', { more: Array(MAX_MORE + 1).fill('One more.') })),
+    'no text': backupOf(good, savedReport('a2', {}, {}, { text: ' ' })), 'signs as a number': backupOf(savedReport('a1', {}, {}, { flags: 5 })), relationship: backupOf(savedReport('a1', {}, { relationship: 'toString' }))
+  };
+  for (const [name, bytes] of Object.entries(bad)) assert.equal(fromBackup(bytes), null, name);
+});
+
+test('the number of left-out sentences in a backup is never lower than the list is long', () => {
+  const [report] = fromBackup(backupOf(savedReport('a1', { skipped: 0, more: ['The bridge closed today.', 'It opened again.'] })));
+  assert.equal(report.skipped, 2);
+});
+
+test('a backup over the limit is not read', () => {
+  const empty = backupOf(savedReport('a1', {}, { excerpt: '' })).length;
+  const sized = length => backupOf(savedReport('a1', {}, { excerpt: 'a'.repeat(length - empty) }));
+  assert.equal(sized(MAX_BACKUP).length, MAX_BACKUP);
+  assert.equal(fromBackup(sized(MAX_BACKUP)).length, 1);
+  assert.equal(fromBackup(sized(MAX_BACKUP + 1)), null);
+});
+
+test('only reports that are not saved yet are added, and a changed one gets a new id', () => {
+  const [one, two] = [savedReport('a1'), savedReport('a2', { skipped: 1 })];
+  const changed = savedReport('a1', {}, { title: 'Another study' });
+  assert.deepEqual(reportsToAdd([one], [one, two]), [two]);
+
+  const [older] = reportsToAdd([changed], [one]);
+  assert.notEqual(older.id, 'a1');
+  assert.deepEqual({ ...older, id: 'a1' }, one);
+  // The same backup again adds nothing, although the ids differ.
+  assert.deepEqual(reportsToAdd([changed, older], [one]), []);
+
+  // A file made by hand can use an id twice.
+  const added = reportsToAdd([], [one, changed, savedReport('a1', { skipped: 3 }), one]);
+  assert.equal(added.length, 3);
+  assert.equal(new Set(added.map(report => report.id)).size, 3);
 });

@@ -14,7 +14,7 @@
   <header class="topbar">
     <a class="brand" href="#home" aria-label="ClaimLens home"><span class="brand-mark">C</span><span>ClaimLens</span></a>
     <nav aria-label="Main">
-      <a class="active" aria-current="page" href="#home">Check a post</a><a href="#history">History</a><a href="#about">About</a>
+      <a class="active" aria-current="page" href="#home">Check a post</a><a href="#compare">Compare</a><a href="#practice">Practice</a><a href="#history">History</a><a href="#about">About</a>
     </nav>
     <button class="icon-btn" id="themeBtn" aria-label="Switch between light and dark">◐</button>
   </header>
@@ -52,7 +52,7 @@
     </section>
 
     <section id="report" class="view report-shell">
-      <div class="analysis-head"><button class="back-btn">← Check another post</button><button class="share-btn" id="copyBtn">Copy report</button></div>
+      <div class="analysis-head"><button class="back-btn">← Check another post</button><div class="share-actions"><button class="share-btn" id="shareBtn">Copy link</button><button class="share-btn" id="copyBtn">Copy report</button></div></div>
       <div class="report-title"><div><h2>Your report</h2><p id="reportDate"></p></div></div>
       <div class="summary-grid">
         <div class="summary-main"><strong id="claimTotal">0</strong><span>Claims found</span></div>
@@ -61,9 +61,14 @@
         <div class="count misleading"><strong id="misleadingCount">0</strong><span>Contradicted, disputed, out of date or missing context</span></div>
         <div class="count unverified"><strong id="unverifiedCount">0</strong><span>No evidence yet</span></div>
       </div>
-      <p class="basis-note">Each status comes only from the sources you add. A warning sign means "worth checking", not "false".</p>
+      <p class="basis-note">Each status comes only from the sources in the report. A warning sign means "worth checking", not "false".</p>
       <div id="reportNotes"></div>
       <div id="claimsList"></div>
+      <details id="moreSentences" hidden>
+        <summary></summary>
+        <p>A report starts with up to 8 claims, and those with the most warning signs come first. These sentences were left out.</p>
+        <ul id="moreList"></ul>
+      </details>
       <section class="mutation" id="mutationSection">
         <div class="section-heading"><h3>How a finding changes as it spreads</h3></div>
         <div class="mutation-flow">
@@ -76,8 +81,38 @@
       </section>
     </section>
 
+    <section id="compare" class="view simple-view">
+      <div class="simple-head"><h1>Compare a post with its source</h1></div>
+      <p class="compare-lede">Paste the original on one side and the post on the other to see which words, numbers and limits changed. ClaimLens shows the differences. It does not say which text is right.</p>
+      <form id="compareForm" novalidate>
+        <div class="compare-inputs">
+          <div><label class="field-label" for="originalText">Original text</label><textarea class="field" id="originalText" rows="8" placeholder="Some participants improved on one memory test."></textarea></div>
+          <div><label class="field-label" for="postText">Post</label><textarea class="field" id="postText" rows="8" placeholder="Science proves it improves memory by 40%."></textarea></div>
+        </div>
+        <button class="primary-btn" type="submit"><span>Compare</span><b>→</b></button>
+        <p class="privacy-note">Both texts stay in your browser and are not saved.</p>
+      </form>
+      <section id="compareResult" aria-labelledby="compareTitle" hidden>
+        <h2 id="compareTitle">What changed</h2>
+        <div id="compareOutput"></div>
+      </section>
+    </section>
+
+    <section id="practice" class="view simple-view">
+      <div class="simple-head"><h1>Practice: spot the warning signs</h1></div>
+      <p class="compare-lede">Read a made-up post and tick what is worth checking. Then see what ClaimLens found and the question behind each sign. The game never asks whether a post is true.</p>
+      <div id="practiceRound"></div>
+    </section>
+
     <section id="history" class="view simple-view">
       <div class="simple-head"><h1>History</h1><p>Your last 12 reports, saved only in this browser.</p></div>
+      <div class="backup">
+        <button type="button" class="share-btn" id="backupBtn">Download backup</button>
+        <button type="button" class="share-btn" id="restoreBtn">Restore a backup</button>
+        <input type="file" id="backupFile" accept=".json,application/json" hidden>
+        <p>When your History is full, a new report replaces the last one in the list. A backup is a file with all your reports. Anyone who has it can read them. Restoring adds reports and never removes any.</p>
+        <p id="restoreNote" role="status"></p>
+      </div>
       <div id="historyList" class="history-list"></div>
     </section>
 
@@ -115,9 +150,24 @@
       </div>
     </form>
   </dialog>
+  <dialog id="shareDialog" aria-labelledby="shareTitle">
+    <form id="shareForm">
+      <h2 id="shareTitle">Share this report as a link</h2>
+      <p><strong>Anyone with the link can read the report.</strong> The whole report is inside the link. Nothing is uploaded, and you can't change or take back a link you have sent.</p>
+      <label class="field-label" for="shareLink">Link</label>
+      <input class="field" id="shareLink" readonly>
+      <p id="longLink" hidden></p>
+      <p id="shareError" role="alert" hidden>Your browser blocked copying. Copy the selected link instead.</p>
+      <div class="edit-actions">
+        <button type="button" class="text-btn" id="cancelShare">Cancel</button>
+        <button type="submit" class="primary-btn" autofocus>Copy link</button>
+      </div>
+    </form>
+  </dialog>
   <div class="toast" id="toast" role="status"></div>
   <script src="rules.js"></script>
   <script src="engine.js"></script>
+  <script src="posts.js"></script>
   <script src="app.js"></script>
 </body>
 </html>

@@ -1,12 +1,18 @@
-const { extractClaims, notEnglish, findMatches, claimStatus, searchLinks, webAddress, toMarkdown, RULES, RELATIONSHIPS } = ClaimLensEngine;
+const { extractClaims, notEnglish, findMatches, findFlags, claimStatus, searchLinks, webAddress, toMarkdown, toLinkData, fromLinkData, toBackup, fromBackup, reportsToAdd, RULES, RELATIONSHIPS, MAX_BACKUP } = ClaimLensEngine;
 
 const $ = selector => document.querySelector(selector);
 const $$ = selector => [...document.querySelectorAll(selector)];
 
 const HISTORY_KEY = 'claimlens-local-history';
 const THEME_KEY = 'claimlens-local-theme';
+const PRACTICE_KEY = 'claimlens-local-practice-best';
 const HISTORY_LIMIT = 12;
 const LINK_TEXT_LIMIT = 20000;
+const LONG_LINK = 2000;
+const COMPARE_LIMIT = 5000;
+const ROUND_SIZE = 6;
+// A web page can't open a file on the computer, so links from a local copy go to the live site.
+const SITE = /^https?:$/.test(location.protocol) ? location.origin + location.pathname : 'https://steventeng2022.github.io/claimlens-local/';
 
 const DEMO_TEXT = 'New research proves that two cups of coffee a day improve memory by 40%, and it works for people of every age!';
 const DEMO_CLAIMS = [
@@ -43,6 +49,7 @@ function imageCardSections(claim, isDemo) {
   const names = claim.evidence.slice(0, 3).map(item => item.title);
   const { status, label } = claimStatus(claim);
   const sections = [{ role: 'heading', text: 'ClaimLens — Reader’s report' }];
+  if (current.shared) sections.push({ role: 'example', text: 'SOMEONE ELSE’S REPORT — opened from a link. Check the claims and sources yourself.' });
   if (isDemo) sections.push({ role: 'example', text: 'EXAMPLE REPORT — original example sources are made up.' });
   sections.push(
     { role: 'claim', text: `Claim: ${claim.text}` },
@@ -127,25 +134,31 @@ function renderClaimImage(claim, isDemo) {
   return canvas;
 }
 
+function downloadFile(blob, name) {
+  let url;
+  try {
+    url = URL.createObjectURL(blob);
+    const link = document.createElement('a');
+    link.href = url;
+    link.download = name;
+    document.body.appendChild(link);
+    link.click();
+    link.remove();
+  } finally {
+    if (url) setTimeout(() => URL.revokeObjectURL(url), 1000);
+  }
+}
+
 function saveClaimImage(claim, index, isDemo) {
   try {
     const canvas = renderClaimImage(claim, isDemo);
     canvas.toBlob(blob => {
       if (!blob) { showToast('Image unavailable. Copy the description instead.'); return; }
-      let url;
       try {
-        url = URL.createObjectURL(blob);
-        const link = document.createElement('a');
-        link.href = url;
-        link.download = `claimlens-claim-${index + 1}.png`;
-        document.body.appendChild(link);
-        link.click();
-        link.remove();
+        downloadFile(blob, `claimlens-claim-${index + 1}.png`);
         showToast('Image ready to download');
       } catch {
         showToast('Image download unavailable. Copy the description instead.');
-      } finally {
-        if (url) setTimeout(() => URL.revokeObjectURL(url), 1000);
       }
     }, 'image/png');
   } catch (error) {
@@ -184,6 +197,8 @@ function loadHistory() {
 }
 
 function saveReport(report) {
+  // A report from a link is stored only when the reader asks for it.
+  if (report.unsavedLink) return true;
   try {
     const others = loadHistory().filter(item => item.id !== report.id);
     localStorage.setItem(HISTORY_KEY, JSON.stringify([report, ...others].slice(0, HISTORY_LIMIT)));
@@ -272,11 +287,12 @@ function claimTextHTML(claim) {
   return html;
 }
 
-function checksHTML(claim) {
+// On the Practice page, picked holds the signs that the reader ticked.
+function checksHTML(claim, picked) {
   const matches = matchesOf(claim);
   return signsOf(claim).map((rule, i) => {
     const words = [...new Set(matches.filter(match => match.id === rule.id).map(match => claim.text.slice(match.start, match.end)))];
-    return `<li><strong>${i + 1}. ${rule.label}</strong><span>${rule.ask}${words.length ? ` <span class="found">Found: ${words.map(word => `“${escapeHTML(word)}”`).join(', ')}</span>` : ''}</span></li>`;
+    return `<li><strong>${i + 1}. ${rule.label}${picked ? ` <small>${picked.includes(rule.id) ? 'You spotted it' : 'You missed it'}</small>` : ''}</strong><span>${rule.ask}${words.length ? ` <span class="found">Found: ${words.map(word => `“${escapeHTML(word)}”`).join(', ')}</span>` : ''}</span></li>`;
   }).join('');
 }
 
@@ -332,6 +348,7 @@ function claimHTML(claim, index) {
 
 function renderReport() {
   const { claims } = current;
+  $('#report h2').textContent = current.shared ? "Someone else's report" : 'Your report';
   const counts = countStatuses(claims);
   const checkable = claims.filter(claim => claimStatus(claim).status !== 'OPINION');
   $('#reportDate').textContent = `Created ${new Intl.DateTimeFormat('en', { dateStyle: 'long', timeStyle: 'short' }).format(new Date(current.date))}`;
@@ -342,19 +359,32 @@ function renderReport() {
   $('#unverifiedCount').textContent = counts.unverified;
 
   const notes = [];
+  if (current.shared) {
+    notes.push(`The claims, sources and key points come from the person who made this link. Check them yourself.${current.unsavedLink
+      ? ' <strong>This report is not saved in your browser</strong>, and changes you make are lost when you leave. <button class="text-btn" type="button" id="saveShared">Save a copy</button>' : ''}`);
+  }
   if (current.isDemo) notes.push('This is an example. The sources are made up to show how a report works.');
   if (current.notEnglish) notes.push('This text does not look like English. The warning signs only work for English, so a claim without one may still need checking.');
   if (current.pressure) notes.push('This post pushes you to share it. Check it first.');
-  if (current.skipped) notes.push(`This is a long text, so ${current.skipped} more ${current.skipped === 1 ? 'sentence is' : 'sentences are'} not listed. Paste it in parts to see the rest.`);
+  const more = current.more || [];
+  if (current.skipped) {
+    notes.push(`This is a long text, so ${current.skipped} more ${current.skipped === 1 ? 'sentence is' : 'sentences are'} not in the report. ${more.length
+      ? `You can add ${more.length === 1 ? 'it' : 'them'} below the claims.${current.skipped > more.length ? ` Only the first ${more.length} are there, so paste the text in parts to see the rest.` : ''}`
+      : 'Paste it in parts to see the rest.'}`);
+  }
   $('#reportNotes').innerHTML = notes.map(note => `<div class="demo-flag">${note}</div>`).join('')
     + (current.sourceUrl ? `<div class="demo-flag">Original post: <a href="${escapeHTML(current.sourceUrl)}" target="_blank" rel="noopener noreferrer">${escapeHTML(current.sourceUrl)}</a></div>` : '');
 
   $('#claimsList').innerHTML = claims.length ? claims.map(claimHTML).join('') : '<div class="empty">There are no claims left in this report.</div>';
+  $('#moreSentences').hidden = !more.length;
+  $('#moreSentences summary').textContent = `${more.length} more ${more.length === 1 ? 'sentence' : 'sentences'}`;
+  $('#moreList').innerHTML = more.map((text, i) => `<li><span id="more-${i}">${escapeHTML(text)}</span><button class="share-btn" type="button" id="add-more-${i}" data-more="${i}" aria-describedby="more-${i}">Add to report</button></li>`).join('');
   $('#mutationSection').style.display = current.isDemo ? 'block' : 'none';
 }
 
 function openReport(report, { push = true } = {}) {
   current = report;
+  $('#moreSentences').open = false;
   renderReport();
   if (push) pushHash('#report=' + report.id);
   route('report');
@@ -392,12 +422,14 @@ function renderHistory() {
     head.appendChild(clearBtn);
   }
   clearBtn.hidden = !reports.length;
+  $('#backupBtn').hidden = !reports.length;
+  $('#restoreNote').textContent = '';
   $('#historyList').innerHTML = reports.length
     ? reports.map(report => {
       const checkable = report.claims.filter(claim => claimStatus(claim).status !== 'OPINION');
       const sourced = checkable.filter(claim => claim.evidence.length).length;
       const dateLabel = new Date(report.date).toLocaleString('en', { dateStyle: 'medium', timeStyle: 'short' });
-      return `<div class="history-card" data-id="${escapeHTML(report.id)}"><button type="button" class="history-open" data-action="open-report"><h3>${escapeHTML(report.title)}</h3><p>${escapeHTML(dateLabel)} · ${report.claims.length} ${report.claims.length === 1 ? 'claim' : 'claims'}</p><span>${sourced} of ${checkable.length} have a source</span></button><button type="button" class="history-delete" data-action="delete-report" aria-label="Delete report from ${escapeHTML(dateLabel)}">Delete</button></div>`;
+      return `<div class="history-card" data-id="${escapeHTML(report.id)}"><button type="button" class="history-open" data-action="open-report"><h3>${escapeHTML(report.title)}</h3><p>${report.shared ? 'Made by someone else · ' : ''}${escapeHTML(dateLabel)} · ${report.claims.length} ${report.claims.length === 1 ? 'claim' : 'claims'}</p><span>${sourced} of ${checkable.length} have a source</span></button><button type="button" class="history-delete" data-action="delete-report" aria-label="Delete report from ${escapeHTML(dateLabel)}">Delete</button></div>`;
     }).join('')
     : '<div class="empty" tabindex="-1">No reports yet. Check a post and it will show up here.</div>';
 }
@@ -445,9 +477,7 @@ function bookmarkCode(page) {
     window.open(${JSON.stringify(page + '#text=')} + encodeURIComponent(part), '_blank', 'noopener');
   })()`;
 }
-// A web page can't open a file on the computer, so a local copy uses the live site.
-const bookmarkPage = /^https?:$/.test(location.protocol) ? location.origin + location.pathname : 'https://steventeng2022.github.io/claimlens-local/';
-$('#bookmarkLink').href = 'javascript:' + encodeURIComponent(bookmarkCode(bookmarkPage));
+$('#bookmarkLink').href = 'javascript:' + encodeURIComponent(bookmarkCode(SITE));
 
 function textFromLink(encoded) {
   let text;
@@ -576,6 +606,25 @@ $('#claimsList').addEventListener('click', event => {
   }
 });
 
+$('#moreList').addEventListener('click', event => {
+  const button = event.target.closest('[data-more]');
+  if (!button) return;
+  const index = Number(button.dataset.more);
+  const [text] = current.more.splice(index, 1);
+  current.claims.push(ClaimLensEngine.newClaim(text));
+  current.skipped--;
+  const saved = updateReport();
+  // Stay in the list, so the reader can add several in a row.
+  if (current.more.length) {
+    restoreClaimFocus($(`#add-more-${Math.min(index, current.more.length - 1)}`));
+  } else {
+    const heading = $(`[data-claim="${current.claims.length - 1}"] h3`);
+    heading.tabIndex = -1;
+    restoreClaimFocus(heading);
+  }
+  if (saved) showToast(`Added as claim ${current.claims.length}`);
+});
+
 $('#historyList').addEventListener('click', event => {
   const button = event.target.closest('button[data-action]');
   if (!button) return;
@@ -604,10 +653,272 @@ $('#historyList').addEventListener('click', event => {
   if (report) openReport(report);
 });
 
+$('#backupBtn').addEventListener('click', () => {
+  try {
+    const day = new Date().toLocaleDateString('en-CA');
+    downloadFile(new Blob([toBackup(loadHistory())], { type: 'application/json' }), `claimlens-backup-${day}.json`);
+    showToast('Backup ready to download');
+  } catch {
+    showToast('Your browser blocked the download.');
+  }
+});
+
+const countReports = count => `${count} ${count === 1 ? 'report' : 'reports'}`;
+
+// Adds the reports of a backup file and returns what to tell the reader. Saved reports are never changed or removed.
+async function restoreBackup(file) {
+  let restored = null;
+  try {
+    if (file.size <= MAX_BACKUP) restored = fromBackup(new Uint8Array(await file.arrayBuffer()));
+  } catch { /* The file can't be read. */ }
+  if (!restored) return 'This file is damaged, too large or not a ClaimLens backup. Nothing was restored.';
+  if (!restored.length) return 'There are no reports in this backup.';
+
+  const saved = loadHistory();
+  const added = reportsToAdd(saved, restored);
+  if (!added.length) return 'Every report in this backup is already in your History.';
+  const room = HISTORY_LIMIT - saved.length;
+  if (room <= 0) return `Your History is full, so nothing was restored. It keeps ${countReports(HISTORY_LIMIT)}. Delete some and restore the backup again.`;
+  if (added.length > room && !confirm(`There is room for ${countReports(room)}, and this backup has ${added.length} that are not in your History. Restore the ${room === 1 ? 'most recent one' : `${room} most recent`}? The reports you have now stay.`)) {
+    return 'Nothing was restored.';
+  }
+  const fitting = added.slice(0, room);
+  try {
+    localStorage.setItem(HISTORY_KEY, JSON.stringify([...saved, ...fitting]));
+  } catch {
+    return 'Your browser storage is full or blocked. Nothing was restored.';
+  }
+  const known = restored.length - added.length;
+  const left = added.length - fitting.length;
+  return `${countReports(fitting.length)} restored.${known ? ` ${known} already in your History.` : ''}${left ? ` ${left} did not fit.` : ''}`;
+}
+
+$('#restoreBtn').addEventListener('click', () => $('#backupFile').click());
+$('#backupFile').addEventListener('change', async event => {
+  const input = event.target;
+  const [file] = input.files;
+  if (!file) return;
+  const message = await restoreBackup(file);
+  // Without this, choosing the same file again does nothing.
+  input.value = '';
+  renderHistory();
+  $('#restoreNote').textContent = message;
+});
+
 $('#copyBtn').addEventListener('click', async () => {
   try { await navigator.clipboard.writeText(toMarkdown(current)); showToast('Report copied'); }
   catch { showToast('Your browser blocked copying. Select the text instead.'); }
 });
+
+const shareDialog = $('#shareDialog');
+$('#shareBtn').addEventListener('click', () => {
+  if (!current.claims.length) { showToast('There are no claims to share.'); return; }
+  const data = toLinkData(current);
+  if (!data) { showToast('This report is too long for a link. Use Copy report instead.'); return; }
+  const link = `${SITE}#shared=${data}`;
+  $('#shareLink').value = link;
+  $('#longLink').hidden = link.length <= LONG_LINK;
+  $('#longLink').textContent = `This link has ${link.length.toLocaleString('en')} characters. Some apps cut long links, so try it after you send it.`;
+  shareDialog.showModal();
+});
+$('#cancelShare').addEventListener('click', () => shareDialog.close());
+$('#shareForm').addEventListener('submit', async event => {
+  event.preventDefault();
+  try {
+    await navigator.clipboard.writeText($('#shareLink').value);
+    shareDialog.close();
+    showToast('Link copied');
+  } catch {
+    $('#shareLink').focus();
+    $('#shareLink').select();
+    $('#shareError').hidden = false;
+  }
+});
+shareDialog.addEventListener('close', () => { $('#shareError').hidden = true; });
+
+$('#reportNotes').addEventListener('click', event => {
+  if (!event.target.closest('#saveShared')) return;
+  const { unsavedLink, ...copy } = current;
+  if (!saveReport(copy)) return;
+  current = copy;
+  history.replaceState(null, '', '#report=' + copy.id);
+  renderReport();
+  const heading = $('#report h2');
+  heading.tabIndex = -1;
+  restoreClaimFocus(heading);
+  showToast('Report saved');
+});
+
+// ---------- Compare ----------
+
+function markedHTML(text, places, tag) {
+  let html = '';
+  let at = 0;
+  for (const { start, end } of places) {
+    html += `${escapeHTML(text.slice(at, start))}<${tag}>${escapeHTML(text.slice(start, end))}</${tag}>`;
+    at = end;
+  }
+  return html + escapeHTML(text.slice(at));
+}
+
+$('#compareForm').addEventListener('submit', event => {
+  event.preventDefault();
+  const fields = [$('#originalText'), $('#postText')];
+  const texts = fields.map(field => field.value.trim());
+  const empty = fields.find((_, i) => !texts[i]);
+  if (empty) { showToast('Paste both texts first'); empty.focus(); return; }
+  const long = fields.find((_, i) => texts[i].length > COMPARE_LIMIT);
+  if (long) { showToast(`Each text can have up to ${COMPARE_LIMIT.toLocaleString('en')} characters. Paste a shorter part.`); long.focus(); return; }
+
+  const [original, post] = texts;
+  const result = ClaimLensEngine.compareTexts(original, post);
+  const list = (items, none) => items.length ? `<ul>${items.map(item => `<li>${item}</li>`).join('')}</ul>` : `<p>${none}</p>`;
+  const signs = RULES.filter(rule => result.signs.includes(rule.id)).map(rule => `<strong>${rule.label}</strong> ${rule.ask}`);
+  $('#compareOutput').innerHTML = `<div class="compare-texts">
+      <article><h3>Original</h3><p>${markedHTML(original, result.removed, 'del')}</p><small>${result.removed.length ? 'Crossed out: gone from the post, or moved' : 'Nothing is gone from the post'}</small></article>
+      <article><h3>Post</h3><p>${markedHTML(post, result.added, 'ins')}</p><small>${result.added.length ? 'Underlined: new in the post, or moved' : 'Nothing is new in the post'}</small></article>
+    </div>
+    <div class="compare-lists">
+      <section><h3>Numbers only in the post</h3>${list(result.numbers.map(escapeHTML), 'None found.')}</section>
+      <section><h3>Careful words that are gone</h3>${list(result.careful.map(escapeHTML), 'None found.')}</section>
+      <section><h3>New warning signs in the post</h3>${list(signs, 'None found.')}</section>
+    </div>`;
+  $('#compareResult').hidden = false;
+  const heading = $('#compareResult h2');
+  heading.tabIndex = -1;
+  heading.focus();
+});
+
+// ---------- Practice ----------
+
+const practiceDecks = { signs: [], plain: [] };
+let round = null;
+
+function shuffle(items) {
+  const mixed = [...items];
+  for (let i = mixed.length - 1; i > 0; i--) {
+    const j = Math.floor(Math.random() * (i + 1));
+    [mixed[i], mixed[j]] = [mixed[j], mixed[i]];
+  }
+  return mixed;
+}
+
+// Takes posts the reader has not seen yet, and starts again when they run out.
+function drawPosts(kind, count) {
+  const deck = practiceDecks[kind];
+  if (deck.length < count) {
+    const posts = ClaimLensPosts.filter(post => !deck.includes(post) && Boolean(findFlags(post).length) === (kind === 'signs'));
+    deck.push(...shuffle(posts));
+  }
+  return deck.splice(0, count);
+}
+
+function bestScore() {
+  try {
+    const saved = localStorage.getItem(PRACTICE_KEY);
+    return /^(?:\d{1,2}|100)$/.test(saved) ? Number(saved) : null;
+  } catch { return null; }
+}
+
+function roundEndHTML() {
+  const score = Math.round(100 * round.points / round.total);
+  const best = bestScore();
+  let note = `Your best score is ${best}%.`;
+  if (best === null || score > best) {
+    note = 'This is your best score so far.';
+    try { localStorage.setItem(PRACTICE_KEY, String(score)); }
+    catch { note = 'Your browser blocked storage, so this score is not saved.'; }
+  }
+  return `<h2>Round finished</h2>
+    <p class="practice-score">You got ${round.points} of ${round.total} points (${score}%).</p>
+    <p>${note}</p>
+    <button class="primary-btn" type="button" data-action="start-round"><span>Play another round</span><b>→</b></button>`;
+}
+
+function answerHTML(post) {
+  const { picked } = round;
+  const flags = findFlags(post);
+  const spotted = flags.filter(id => picked.includes(id)).length;
+  const extra = RULES.filter(rule => picked.includes(rule.id) && !flags.includes(rule.id)).map(rule => `<strong>${rule.label}</strong>`);
+  const heading = flags.length
+    ? `You spotted ${spotted} of ${flags.length} ${flags.length === 1 ? 'sign' : 'signs'}`
+    : picked.length ? 'ClaimLens found no warning signs' : 'Right, ClaimLens found no warning signs either';
+  return `<h3>${heading}</h3>
+    ${flags.length ? `<ul class="checks">${checksHTML({ text: post, flags }, picked)}</ul>` : '<p>Not every post has a warning sign.</p>'}
+    ${extra.length ? `<p>You ${spotted ? 'also ' : ''}ticked ${extra.join(', ')}. ClaimLens did not find ${extra.length === 1 ? 'that' : 'those'} here. It only looks at the wording, so you may have noticed something it can't.</p>` : ''}
+    <p>${flags.length ? 'A sign means "worth checking". It does not prove the post false.' : 'A post without signs is not proven true.'}</p>
+    <button class="primary-btn" type="button" data-action="next-post"><span>${round.step + 1 < round.posts.length ? 'Next post' : 'See my score'}</span><b>→</b></button>`;
+}
+
+function questionHTML() {
+  return `<form id="practiceForm">
+      <fieldset><legend>What is worth checking?</legend>
+        <div class="practice-signs">${RULES.map(rule => `<label><input type="checkbox" name="sign" value="${rule.id}"> ${rule.label}</label>`).join('')}</div>
+      </fieldset>
+      <div class="practice-answer">
+        <button class="primary-btn" type="submit"><span>Check my answer</span><b>→</b></button>
+        <button class="share-btn" type="button" data-action="nothing">Nothing stands out</button>
+      </div>
+    </form>`;
+}
+
+function renderPractice() {
+  let html;
+  if (!round) {
+    const best = bestScore();
+    html = `<p>A round has ${ROUND_SIZE} posts and takes about two minutes. You get a point for each sign you spot and lose one for each extra tick. A post without signs gives a point for “Nothing stands out”.</p>
+      ${best === null ? '' : `<p>Your best score is ${best}%.</p>`}
+      <button class="primary-btn" type="button" data-action="start-round"><span>Start</span><b>→</b></button>`;
+  } else if (round.step === round.posts.length) {
+    html = roundEndHTML();
+  } else {
+    const post = round.posts[round.step];
+    html = `<h2>Post ${round.step + 1} of ${round.posts.length}</h2>
+      <blockquote class="practice-post">${round.picked ? claimTextHTML({ text: post, flags: findFlags(post) }) : escapeHTML(post)}</blockquote>
+      ${round.picked ? answerHTML(post) : questionHTML()}`;
+  }
+  $('#practiceRound').innerHTML = html;
+}
+
+function showPractice() {
+  renderPractice();
+  const heading = $(round.picked ? '#practiceRound h3' : '#practiceRound h2');
+  heading.tabIndex = -1;
+  heading.focus();
+}
+
+function checkAnswer(picked) {
+  const flags = findFlags(round.posts[round.step]);
+  const spotted = flags.filter(id => picked.includes(id)).length;
+  round.picked = picked;
+  round.points += flags.length ? Math.max(0, 2 * spotted - picked.length) : Number(!picked.length);
+  round.total += flags.length || 1;
+  showPractice();
+}
+
+$('#practiceRound').addEventListener('submit', event => {
+  event.preventDefault();
+  const picked = [...new FormData(event.target)].map(([, id]) => id);
+  if (picked.length) checkAnswer(picked);
+  else showToast('Tick what is worth checking, or choose “Nothing stands out”.');
+});
+
+$('#practiceRound').addEventListener('click', event => {
+  const action = event.target.closest('[data-action]')?.dataset.action;
+  if (action === 'nothing') {
+    checkAnswer([]);
+    return;
+  }
+  if (action === 'start-round') {
+    round = { posts: shuffle([...drawPosts('signs', ROUND_SIZE - 1), ...drawPosts('plain', 1)]), step: 0, picked: null, points: 0, total: 0 };
+  } else if (action === 'next-post') {
+    round.step++;
+    round.picked = null;
+  } else return;
+  showPractice();
+});
+
+renderPractice();
 
 function sameHash(a, b) {
   const norm = value => (!value || value === '#home') ? '#home' : value;
@@ -654,7 +965,21 @@ if (savedTheme === 'dark' || savedTheme === 'light') {
 
 function syncFromHash() {
   if (editor.open) editor.close();
+  if (shareDialog.open) shareDialog.close();
   const hash = location.hash;
+  if (hash.startsWith('#shared=')) {
+    const data = hash.slice('#shared='.length);
+    // Coming back to a report that is still open keeps the reader's changes.
+    const shared = current?.unsavedLink === data ? current : fromLinkData(data);
+    if (shared) {
+      openReport({ id: Date.now().toString(36), shared: true, unsavedLink: data, ...shared }, { push: false });
+    } else {
+      history.replaceState(null, '', '#home');
+      route('home');
+      showToast('That report link is damaged or too long.');
+    }
+    return;
+  }
   if (hash.startsWith('#text=')) {
     history.replaceState(null, '', '#home');
     route('home');
@@ -673,7 +998,7 @@ function syncFromHash() {
     }
     return;
   }
-  if (['#history', '#about'].includes(hash)) {
+  if (['#compare', '#practice', '#history', '#about'].includes(hash)) {
     route(hash.slice(1));
     return;
   }

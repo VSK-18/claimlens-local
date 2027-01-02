@@ -5,6 +5,12 @@
   const { RULES, OPINION, HARD_SIGNS, NAVIGATION, CREDITS } = isNode ? require('./rules.js') : root.ClaimLensRules;
 
   const MAX_CLAIMS = 8;
+  // Sentences kept for the reader to add. More than this could fill the browser's storage.
+  const MAX_MORE = 100;
+  // The longest report that fits in a link, in characters.
+  const MAX_LINK_DATA = 30000;
+  // The largest backup file that is read, in bytes. A browser keeps about half of this per site.
+  const MAX_BACKUP = 10000000;
   const MIN_WORDS = 3;
   const MAX_KEYWORDS = 4;
 
@@ -38,6 +44,9 @@
   const TITLE = /\b(?:Dr|Mr|Mrs|Ms|Prof|St|vs|Gen|Sen|Rep|Gov)\.$/;
   // After these, the sentence goes on only if the next word starts in lower case or is a number.
   const ABBREVIATION = /(?:\b(?:[A-Za-z]\.){2,}|\b(?:etc|approx|est|Inc|Ltd|Co|Corp|No|Jan|Feb|Mar|Apr|Aug|Sept?|Oct|Nov|Dec)\.)$/;
+  // After a time such as "5 p.m.", a weekday or a date belongs to the same sentence.
+  const CLOCK = /\b[ap]\.m\.$/i;
+  const DAY = /^(?:(?:Mon|Tues|Wednes|Thurs|Fri|Satur|Sun)days?\b|(?:January|February|March|April|May|June|July|August|September|October|November|December) \d|(?:Jan|Feb|Mar|Apr|Aug|Sept?|Oct|Nov|Dec)\.$)/;
   // Keep initials at the start or after a name with the capitalized word that follows.
   const NAME_INITIAL = /(?:^|(?:\p{Lu}[\p{L}'’-]+|\p{Lu}\.)\s)\p{Lu}\.$/u;
 
@@ -54,6 +63,13 @@
   // Flags and hearts often precede a name. Check the first character of each whole emoji.
   const FLAG_OR_HEART = /^[\p{Regional_Indicator}🏳🏴🏁🚩🎌❤♥❣💕💞💓💗💖💘💝💟💔🩷🧡💛💚💙🩵💜🤎🖤🩶🤍]/u;
 
+  // A capital may continue a title ("the U.S. President") or start a new sentence.
+  function continuesTitle(current, piece) {
+    if (/\b(?:Inc|Ltd|Corp|Co)\.$/.test(current)) return /^(?:Chief|CEO|Chair|Director)\b/.test(piece);
+    if (!/(?:^(?:The )?|\b(?:met|joined|called|asked|invited) the )(?:[A-Z]\.){2,}$/.test(current)) return false;
+    return /^(?:President|Senate|Government|House|Secretary|Navy|Supreme Court|Parliament|Department)\b/.test(piece);
+  }
+
   function splitSentences(text) {
     const sentences = [];
     if (emojiRun) {
@@ -62,13 +78,14 @@
         return run.match(emoji).every(symbol => FLAG_OR_HEART.test(symbol)) ? run : '\n';
       });
     }
-    for (const line of text.split(/\r?\n/)) {
+    for (const line of text.split(/\r\n|[\r\n\u2028\u2029]/)) {
       let current = '';
       // A sentence ends at . ! ? or … followed by a space, so 3.5 and example.com stay whole.
       for (const piece of line.split(/(?<=[.!?…]["”’')\]]*)\s+/)) {
-        const carriesOn = TITLE.test(current) ||
+        const carriesOn = TITLE.test(current) || continuesTitle(current, piece) ||
           (/…["”’')\]]*$/.test(current) && /^\p{Ll}/u.test(piece)) ||
           (ABBREVIATION.test(current) && /^[a-z\d]/.test(piece)) ||
+          (CLOCK.test(current) && DAY.test(piece)) ||
           (NAME_INITIAL.test(current) && !LETTER_LABEL.test(current) && /^\p{Lu}/u.test(piece));
         if (current && !carriesOn) { sentences.push(current); current = ''; }
         current = current ? `${current} ${piece}` : piece;
@@ -90,10 +107,39 @@
   const TRAILING_TAGS = new RegExp(String.raw`(?:[\s,;:–—-]{1,5}${TAG})+(?=[.!?…"”’']*$)`, 'u');
   const INNER_HASHTAG = /(^|[\s"“‘'(\[])#(?=[\p{N}_]*\p{L})/gu;
 
+  // The quote marks in the text that have no partner: those closed but not opened, and those opened but not closed.
+  // A straight mark opens after a space and closes before one. An apostrophe, as in "workers' pay", is not a quote mark.
+  function unpairedQuotes(text) {
+    const open = [];
+    const closed = [];
+    for (const { 0: mark, index } of text.matchAll(/["“”'‘’]/g)) {
+      const before = text[index - 1] || ' ';
+      const after = text[index + 1] || ' ';
+      const single = /['‘’]/.test(mark);
+      const kind = single ? "'" : '"';
+      if (/[“‘]/.test(mark) || (/["']/.test(mark) && /[\s(\[—–-]/.test(before) && /\S/.test(after))) {
+        if (!(single && /\d/.test(after))) open.push(kind);
+      } else if (/[^\p{L}\p{N}]/u.test(after) && !(single && /s/i.test(before))) {
+        const at = open.lastIndexOf(kind);
+        if (at < 0) closed.push(kind); else open.splice(at);
+      }
+    }
+    return { open, closed };
+  }
+
   function cleanClaim(sentence) {
-    const text = sentence.replace(LINK, '').replace(LEADING, '').replace(TRAILING_TAGS, '')
-      .replace(/[\s"”’')\]]+$/, '').replace(INNER_HASHTAG, '$1');
-    return ABBREVIATION.test(text) ? text : text.replace(/[.…]+$/, '');
+    const linkless = sentence.replace(LINK, '');
+    const start = linkless.replace(LEADING, '');
+    const main = start.replace(TRAILING_TAGS, '');
+    const inside = main.replace(/(?:[\s"”’')\]]+|["”’']+[.…]+)$/, '');
+    const words = inside.replace(INNER_HASHTAG, '$1');
+    const text = ABBREVIATION.test(words) ? words : words.replace(/[.…]+$/, '');
+    // Keep an outer quote mark when its partner is still in the text.
+    const { open, closed } = unpairedQuotes(inside);
+    const keep = (marks, partners) => [...marks].filter(mark => partners.includes(/['‘’]/.test(mark) ? "'" : '"')).join('');
+    const opening = linkless.slice(0, linkless.length - start.length).match(/["“‘']*$/)[0];
+    const closing = main.slice(inside.length).match(/^["”’']*/)[0];
+    return keep(opening, closed) + text + keep(closing, open);
   }
 
   const SEARCHES = new Map(RULES.map(rule => [rule, rule.patterns.map(pattern => new RegExp(pattern.source, pattern.flags + 'g'))]));
@@ -141,16 +187,23 @@
     return OPINION.test(text) && !flags.some(id => HARD_SIGNS.includes(id));
   }
 
+  // Dotted abbreviations such as "U.S." stay one word, so they can be search words.
+  // The lookbehind keeps the tail of a longer word, such as "example.com", out of it,
+  // and the lookahead stops the abbreviation eating the first letter of a longer
+  // component, as in "I.B.Market" or "a.bread".
   function wordsIn(text) {
-    return text.match(/[\p{L}\p{N}]+(?:['’-][\p{L}\p{N}]+)*/gu) || [];
+    return text.match(/(?<![\p{L}\p{N}])\p{L}(?:\.\p{L})+\.?(?![\p{L}\p{N}]|\.[\p{L}\p{N}]{2,})|[\p{L}\p{N}]+(?:['’-][\p{L}\p{N}]+)*/gu) || [];
   }
+
+  // Dotted abbreviations that say nothing about the topic.
+  const NOT_SEARCH_WORDS = new Set(['a.m', 'p.m', 'e.g', 'i.e']);
 
   function keywords(text) {
     const words = wordsIn(text);
     const topic = new Map();
     for (const [i, word] of words.entries()) {
       const key = word.toLowerCase();
-      if (key.length < 2 || /^\d+$/.test(key) || /['’]/.test(key) || STOPWORDS.has(key) || topic.has(key)) continue;
+      if (key.length < 2 || /^\d+$/.test(key) || /['’]/.test(key) || STOPWORDS.has(key) || NOT_SEARCH_WORDS.has(key.replace(/\.$/, '')) || topic.has(key)) continue;
       // Keep "New" only with a capitalized search word and room for both.
       if (words[i - 1] === 'New' && /^\p{Lu}/u.test(word) && topic.size + 1 < MAX_KEYWORDS) {
         topic.set('new', 'New');
@@ -213,11 +266,32 @@
     return looksOther || lacksEnglish ? 'other-language' : '';
   }
 
+  // A few rhetorical question openers introduce a statement. For an omitted
+  // "that", look for a likely finite verb after a subject; a noun phrase such
+  // as "the mayor of this town" is not enough evidence of a claim.
+  const QUESTION_OPENER = /^(?:did you know|can you believe)\s+(?:(that)\s+)?/i;
+  const QUESTION_WORD = /^(?:who|whom|whose|what|where|when|why|how|whether|if)\b/i;
+  const LIKELY_PREDICATE = /\s(?:is|are|was|were|has|have|had|will|would|can|could|does|do|did|cures?|skips?|causes?|prevents?|kills?|triggers?|boosts?|improves?|reduces?|makes?(?!\s+of\b)|[a-z]{3,}ed)\b/i;
+
+  function claimFromSentence(sentence) {
+    const cleaned = cleanClaim(sentence);
+    if (!/\?["”’')\]]*$/.test(sentence)) return cleaned;
+    const opener = cleaned.match(QUESTION_OPENER);
+    if (!opener) return '';
+    const embedded = cleaned.slice(opener[0].length).replace(/\?$/, '').trim();
+    if (QUESTION_WORD.test(embedded) || (!opener[1] && !LIKELY_PREDICATE.test(embedded))) return '';
+    return embedded.replace(/^\p{Ll}/u, letter => letter.toUpperCase());
+  }
+
+  function newClaim(text) {
+    const flags = findFlags(text);
+    return { text, flags, opinion: isOpinion(text, flags), query: keywords(text), evidence: [] };
+  }
+
   function extractClaims(text) {
     const seen = new Set();
     const candidates = splitSentences(text)
-      .filter(sentence => !/\?["”’')\]]*$/.test(sentence))
-      .map(cleanClaim)
+      .map(claimFromSentence)
       .filter(sentence => !NAVIGATION.test(sentence) && !CREDITS.some(pattern => pattern.test(sentence)))
       .filter(sentence => {
         if (wordsIn(sentence).length < MIN_WORDS) return false;
@@ -227,19 +301,17 @@
         return true;
       })
       .map((sentence, order) => {
-        const flags = findFlags(sentence);
-        const weight = RULES.filter(rule => flags.includes(rule.id)).reduce((sum, rule) => sum + rule.weight, 0);
-        return { order, weight, text: sentence, flags, opinion: isOpinion(sentence, flags), query: keywords(sentence), evidence: [] };
+        const claim = newClaim(sentence);
+        const weight = RULES.filter(rule => claim.flags.includes(rule.id)).reduce((sum, rule) => sum + rule.weight, 0);
+        return { order, weight, ...claim };
       });
     // "Share this now!" is pressure, not a claim. Report it, but don't ask for evidence.
     const pressure = candidates.some(claim => claim.flags.includes('pressure'));
     const checkable = candidates.filter(claim => claim.flags.join() !== 'pressure');
-    const kept = [...checkable]
-      .sort((a, b) => b.weight - a.weight || a.order - b.order)
-      .slice(0, MAX_CLAIMS)
-      .sort((a, b) => a.order - b.order)
-      .map(({ order, weight, ...claim }) => claim);
-    return { claims: kept, skipped: checkable.length - kept.length, pressure };
+    const chosen = new Set([...checkable].sort((a, b) => b.weight - a.weight || a.order - b.order).slice(0, MAX_CLAIMS));
+    const kept = checkable.filter(claim => chosen.has(claim)).map(({ order, weight, ...claim }) => claim);
+    const more = checkable.filter(claim => !chosen.has(claim)).slice(0, MAX_MORE).map(claim => claim.text);
+    return { claims: kept, skipped: checkable.length - kept.length, more, pressure };
   }
 
   function claimStatus(claim) {
@@ -268,6 +340,7 @@
 
   function toMarkdown(report) {
     const lines = ['# ClaimLens report', ''];
+    if (report.shared) lines.push("This is someone else's report, opened from a link. Check the claims and sources yourself.", '');
     if (report.isDemo) lines.push('This is an example. The sources are made up to show how a report works.', '');
     if (report.sourceUrl) lines.push(`Original post: ${report.sourceUrl}`, '');
     report.claims.forEach((claim, index) => {
@@ -282,7 +355,269 @@
     return lines.join('\n');
   }
 
-  const api = { extractClaims, notEnglish, splitSentences, findMatches, findFlags, keywords, claimStatus, searchLinks, webAddress, toMarkdown, RULES, RELATIONSHIPS, MAX_CLAIMS };
+  // Packs what the report page shows into text for a link. Returns '' if it is too long.
+  function toLinkData(report) {
+    const data = {
+      v: 1, date: report.date, sourceUrl: report.sourceUrl, isDemo: report.isDemo, notEnglish: report.notEnglish, pressure: report.pressure, skipped: report.skipped,
+      claims: report.claims.map(({ text, opinion, query, evidence }) => ({ text, opinion, query, evidence }))
+    };
+    const bytes = new TextEncoder().encode(JSON.stringify(data));
+    if (bytes.length > MAX_LINK_DATA) return '';
+    const packed = btoa(Array.from(bytes, byte => String.fromCharCode(byte)).join('')).replaceAll('+', '-').replaceAll('/', '_').replace(/=+$/, '');
+    return packed.length > MAX_LINK_DATA ? '' : packed;
+  }
+
+  function readJSON(bytes) {
+    return JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(bytes));
+  }
+
+  function line(value = '') {
+    if (typeof value !== 'string') throw new TypeError('Text expected');
+    return value.replace(/\s+/g, ' ').trim();
+  }
+
+  function required(value) {
+    if (!line(value)) throw new TypeError('Text missing');
+    return line(value);
+  }
+
+  // Checks a report from a link or a file. Anyone can write one, so nothing in it is trusted.
+  // Throws if a field has the wrong type.
+  function checkReport(data) {
+    return {
+      date: new Date(line(data.date)).toISOString(), sourceUrl: webAddress(line(data.sourceUrl)),
+      isDemo: data.isDemo === true, notEnglish: data.notEnglish === true, pressure: data.pressure === true,
+      skipped: Number.isSafeInteger(data.skipped) && data.skipped > 0 ? data.skipped : 0,
+      claims: data.claims.map(claim => {
+        const text = required(claim.text);
+        return {
+          text, flags: findFlags(text), opinion: claim.opinion === true, query: line(claim.query),
+          evidence: claim.evidence.map(item => {
+            if (!Object.hasOwn(RELATIONSHIPS, item.relationship)) throw new TypeError('Unknown relationship');
+            return { title: required(item.title), url: webAddress(line(item.url)), relationship: item.relationship, excerpt: line(item.excerpt) };
+          })
+        };
+      })
+    };
+  }
+
+  // Reads a report from a link. Returns null if it is damaged, too long or not a report.
+  function fromLinkData(packed) {
+    try {
+      if (packed.length > MAX_LINK_DATA) return null;
+      const data = readJSON(Uint8Array.from(atob(packed.replaceAll('-', '+').replaceAll('_', '/')), char => char.charCodeAt(0)));
+      if (data.v !== 1 || !data.claims.length) return null;
+      const report = checkReport(data);
+      return { title: report.claims[0].text.slice(0, 80), ...report };
+    } catch { return null; }
+  }
+
+  // A saved report has more than a link: an id, a title, whose report it is, the signs from the day it was made,
+  // and the sentences that were left out.
+  function checkSavedReport(data) {
+    const report = checkReport(data);
+    if (!/^[\w-]{1,64}$/.test(required(data.id))) throw new TypeError('Unknown kind of id');
+    report.claims.forEach((claim, i) => {
+      const flags = new Set(data.claims[i].flags);
+      claim.flags = [...flags].filter(flag => RULES.some(rule => rule.id === flag));
+    });
+    const saved = { id: data.id, title: line(data.title), ...(data.shared === true && { shared: true }), ...report };
+    if (data.more !== undefined) {
+      if (data.more.length > MAX_MORE) throw new RangeError('Too many sentences');
+      saved.more = data.more.map(required);
+      // Adding a sentence takes one off this number, so it can't be lower than the list is long.
+      saved.skipped = Math.max(saved.skipped, saved.more.length);
+    }
+    return saved;
+  }
+
+  function toBackup(reports) {
+    return JSON.stringify({ app: 'ClaimLens', v: 1, reports }, null, 2);
+  }
+
+  // Reads the bytes of a backup file. Returns null if any part is damaged, so a file is never half restored.
+  function fromBackup(bytes) {
+    try {
+      if (bytes.length > MAX_BACKUP) return null;
+      const data = readJSON(bytes);
+      return data.app === 'ClaimLens' && data.v === 1 ? data.reports.map(checkSavedReport) : null;
+    } catch { return null; }
+  }
+
+  // Finds the reports of a backup that are not saved yet. A report that was changed after the backup is
+  // a different one, so it gets a new id and both versions can stay.
+  function reportsToAdd(saved, restored) {
+    const contentOf = report => {
+      try {
+        const { id, ...content } = checkSavedReport(report);
+        return JSON.stringify(content);
+      } catch { return null; }
+    };
+    const ids = new Set(saved.map(report => report.id));
+    const known = new Set(saved.map(contentOf));
+    let number = Date.now();
+    const added = [];
+    for (const report of restored) {
+      const content = contentOf(report);
+      if (known.has(content)) continue;
+      let { id } = report;
+      while (ids.has(id)) id = (number++).toString(36);
+      ids.add(id);
+      known.add(content);
+      added.push({ ...report, id });
+    }
+    return added;
+  }
+
+  // ---------- Comparing a post with its source ----------
+
+  const COMPARE_WORD = /\d[\d,]*(?:\.\d+)?%?|\p{L}[\p{L}\p{M}\p{N}]*(?:['’-][\p{L}\p{N}]+)*/gu;
+  const CAREFUL = /\b(?:in (?:mice|rats|animals|a (?:lab|laboratory|dish))|(?:more|further) (?:research|studies) (?:is|are) needed|up to|perhaps|possibly|probably|likely|some|suggest(?:s|ed)?|appears? to|seems? to|preliminary|(?:early|limited|small) (?:study|studies|trial|trials|group|sample|results|research|evidence))\b|\b(?:may|might|could)\b(?! \d)/g;
+  const SMALL_NUMBERS = ['zero', 'one', 'two', 'three', 'four', 'five', 'six', 'seven', 'eight', 'nine', 'ten', 'eleven', 'twelve'];
+
+  function compareWords(text) {
+    return [...text.matchAll(COMPARE_WORD)].map(({ 0: word, index }) => ({
+      start: index, end: index + word.length, key: word.toLowerCase().replaceAll('’', "'").replace(/,(?=\d)|,$/g, '')
+    }));
+  }
+
+  // Normalize the spelling without rounding long IDs or precise percentages.
+  function numberKey(digits) {
+    const [whole, fraction = ''] = digits.replaceAll(',', '').split('.');
+    const decimal = fraction.replace(/0+$/, '');
+    return whole.replace(/^0+(?=\d)/, '') + (decimal ? '.' + decimal : '');
+  }
+
+  // What can follow a number. Words may be in any case. Symbols may not: "5m" can be metres, "5M" cannot.
+  const LETTER = '[\\p{L}\\p{M}\\p{N}]';
+  const after = ([name, words, symbols]) => ({
+    name, tests: [[words, 'iuy'], [symbols, 'uy']].filter(([source]) => source).map(([source, flags]) => new RegExp(`(?:\\s*|-)(?:${source})(?!${LETTER})`, flags))
+  });
+  const SIZES = [
+    [2, 'hundred'], [3, 'thousand', 'k|K'], [5, 'lakhs?'], [6, 'millions?|mln|mn', 'm|M'], [7, 'crores?'], [9, 'billions?|bn', 'b|B'], [12, 'trillions?|tn', 'T']
+  ].map(after);
+  // A name with a space fits either one: "pounds" can be money or weight, and "degrees" can be Celsius.
+  const UNITS = [
+    ['%', 'per ?cent|%'], ['points', 'percentage points?'],
+    ['$', '(?:US |U\\.S\\. )?dollars?|USD|\\$'], ['€', 'euros?|EUR|€'], ['£', 'GBP|£'], ['£ lb', 'pounds?'], ['¥', 'yen|JPY'], ['CNY', 'yuan|CNY'], ['¥ CNY', '¥'], ['₹', 'rupees?|INR|₹'], ['CAD', 'Canadian dollars?|CAD'], ['AUD', 'Australian dollars?|AUD'], ['cent', 'cents?|¢'],
+    ['mcg', 'micrograms?|mcg|[µμ]g'], ['mg', 'milligrams?|mg'], ['g', 'grams?|grammes?', 'g'], ['kg', 'kilograms?|kilos?|kgs?'], ['tonne', 'tonnes?|metric tons?', 't'], ['ton', 'tons?'], ['oz', 'ounces?|oz'], ['lb', 'lbs?'],
+    ['mm', 'millimet(?:er|re)s?|mm'], ['cm', 'centimet(?:er|re)s?|cm'], ['m', 'met(?:er|re)s?', 'm'], ['km', 'kilomet(?:er|re)s?|kms?'], ['inch', 'inch(?:es)?'], ['ft', 'foot|feet|ft'], ['yard', 'yards?'], ['mile', 'miles?'],
+    ['km/h', 'kilomet(?:er|re)s? (?:per|an) hour|km/h|kmh|kph'], ['mph', 'miles? (?:per|an) hour|mph'],
+    ['ml', 'millilit(?:er|re)s?|ml'], ['l', 'lit(?:er|re)s?', 'l|L'], ['gallon', 'gallons?'],
+    ['second', 'seconds?|secs?'], ['minute', 'minutes?|mins?'], ['hour', 'hours?|hrs?', 'h'], ['day', 'days?'], ['week', 'weeks?'], ['month', 'months?'], ['year', 'years?|yrs?'], ['decade', 'decades?'], ['century', 'century|centuries'],
+    ['° °C °F', 'degrees?|°'], ['°C', '(?:degrees? |°\\s?)?(?:Celsius|centigrade)|(?:degrees? |°\\s?)C'], ['°F', '(?:degrees? |°\\s?)?Fahrenheit|(?:degrees? |°\\s?)F']
+  ].map(after);
+  const CURRENCIES = { us$: '$', usd: '$', c$: 'CAD', ca$: 'CAD', cad: 'CAD', a$: 'AUD', au$: 'AUD', aud: 'AUD', eur: '€', gbp: '£', jpy: '¥', cny: 'CNY', '¥': '¥ CNY', inr: '₹', rs: '₹' };
+  // The dash in 10-20, 2026-12-30 and COVID-19 is not a minus sign, so there must be no letter or number before it.
+  const BEFORE = new RegExp(`(?:(?<!${LETTER}|[)\\]_/%°–−-]|[\\d%°]\\s+)([–−-]|minus\\s+))?((?:(?<!${LETTER})(?:US|CA?|AU?|NZ|HK|S))?\\$\\s?|\\p{Sc}\\s?|(?<!${LETTER})(?:USD|EUR|GBP|JPY|CNY|INR|CAD|AUD|Rs\\.?)\\s?)?((?<=\\p{Sc})[–−-])?$`, 'iu');
+  const NUMBER = new RegExp(`\\d+(?:,\\d+)*(?:\\.\\d+)?|(?<!${LETTER}|['’-])(?:${SMALL_NUMBERS.join('|')})(?!${LETTER}|['’])`, 'giu');
+
+  // The longest size or unit at this place in the text.
+  function readAfter(text, at, list) {
+    let found = { name: '', end: at };
+    for (const { name, tests } of list) for (const test of tests) {
+      test.lastIndex = at;
+      if (test.test(text) && test.lastIndex > found.end) found = { name, end: test.lastIndex };
+    }
+    return found;
+  }
+
+  function withZeros(digits, zeros) {
+    const [whole, fraction = ''] = digits.replaceAll(',', '').split('.');
+    return numberKey(whole + fraction.slice(0, zeros).padEnd(zeros, '0') + '.' + fraction.slice(zeros));
+  }
+
+  // Every number with its minus sign, currency, size and unit, so that "$5m" and "5 million dollars" are the same amount.
+  function amountsIn(text) {
+    const amounts = [...text.matchAll(NUMBER)].map(({ 0: written, index }) => {
+      const [before, minus, currency = '', innerMinus] = text.slice(Math.max(0, index - 30), index).match(BEFORE);
+      const symbol = currency.toLowerCase().replace(/[\s.]/g, '');
+      const money = CURRENCIES[symbol] || symbol;
+      const small = SMALL_NUMBERS.indexOf(written.toLowerCase());
+      const numberEnd = index + written.length;
+      let size = readAfter(text, numberEnd, SIZES);
+      const sizeText = text.slice(numberEnd, size.end);
+      // Without a currency, "5 m" is a length, "5T" is no amount, and "5m" can be a length or a size.
+      if (!money && /^[\s-]\p{L}$|^T$/u.test(sizeText)) size = { name: 0, end: numberEnd };
+      const unit = money ? { name: money, end: size.end } : readAfter(text, size.end, UNITS);
+      return {
+        start: index - before.length, end: unit.end, minus: Boolean(minus || innerMinus), digits: small < 0 ? written : String(small), word: small >= 0,
+        zeros: [size.name || 0], unit: unit.name, metres: sizeText === 'm' && !unit.name, currency, sizeText: text.slice(numberEnd, size.end), unitText: text.slice(size.end, unit.end)
+      };
+    });
+    // In "10 to 20 kg" and "$5-10" the unit counts for both numbers. In "5 to 10 million" the size may.
+    amounts.slice(1).forEach((to, i) => {
+      const from = amounts[i];
+      const gap = text.slice(from.end, to.start);
+      const range = /^[^\S\n]?(?:[–−-]|to)[^\S\n]?$/i.test(gap) || gap === ' and ' && /\bbetween $/i.test(text.slice(Math.max(0, from.start - 9), from.start));
+      if (!range) return;
+      if (to.zeros[0] && !from.zeros[0]) from.zeros.push(to.zeros[0]);
+      if (to.unit && !from.unit) Object.assign(from, { unit: to.unit, currency: to.currency, unitText: to.unitText });
+      else if (from.currency && !to.unit) Object.assign(to, { unit: from.unit, currency: from.currency });
+    });
+    return amounts.map(amount => {
+      const { word, minus, digits, unit, currency, sizeText, unitText } = amount;
+      const values = amount.zeros.map(zeros => (minus ? '-' : '') + withZeros(digits, zeros));
+      const keys = values.flatMap(value => unit.split(' ').map(name => `${value} ${name}`));
+      if (amount.metres) keys.push(`${minus ? '-' : ''}${withZeros(digits, 0)} m`);
+      // "5 kg" and "5" are no difference to report, because the page already marks the word "kg". It does not mark $, % and °.
+      const marked = unit && unit !== '%' && !/[\p{Sc}°]/u.test(currency + unitText);
+      return {
+        word, keys, shown: `${minus ? '-' : ''}${currency}${digits}${sizeText}${unit === '%' ? '%' : unitText}`.replace(/\s+/g, ' '),
+        // What this number also stands for in the original, and what it also accepts there when it is in the post.
+        covers: marked ? values.map(value => `${value} any`) : [], accepts: !unit ? values.map(value => `${value} any`) : marked ? values.map(value => `${value} `) : []
+      };
+    });
+  }
+
+  // Describes how a post differs from its source: the words that are gone, new or moved, as places in the text,
+  // amounts only in the post, careful words that are gone, and new warning signs. It never says which one is right.
+  function compareTexts(original, post) {
+    const a = compareWords(original);
+    const b = compareWords(post);
+    // Longest common run of words, in order.
+    const width = b.length + 1;
+    const best = new Uint16Array((a.length + 1) * width);
+    for (let i = a.length - 1; i >= 0; i--) {
+      for (let j = b.length - 1; j >= 0; j--) {
+        best[i * width + j] = a[i].key === b[j].key ? best[(i + 1) * width + j + 1] + 1 : Math.max(best[(i + 1) * width + j], best[i * width + j + 1]);
+      }
+    }
+    const removed = [];
+    const added = [];
+    let i = 0;
+    let j = 0;
+    while (i < a.length || j < b.length) {
+      if (i < a.length && j < b.length && a[i].key === b[j].key) { i++; j++; }
+      else if (j === b.length || (i < a.length && best[(i + 1) * width + j] >= best[i * width + j + 1])) removed.push(a[i++]);
+      else added.push(b[j++]);
+    }
+    // Changed words next to each other become one place.
+    const places = (words, all) => {
+      const joined = [];
+      let last = -2;
+      for (const word of words) {
+        const at = all.indexOf(word, last < 0 ? 0 : last);
+        if (at === last + 1) joined.at(-1).end = word.end; else joined.push({ start: word.start, end: word.end });
+        last = at;
+      }
+      return joined;
+    };
+
+    const known = new Set(amountsIn(original).flatMap(({ keys, covers }) => [...keys, ...covers]));
+    const numbers = [...new Map(amountsIn(post).filter(({ word, keys, accepts }) => !word && ![...keys, ...accepts].some(key => known.has(key))).map(({ keys, shown }) => [keys[0], shown])).values()];
+    // The first word of a sentence is put in lower case, except "May", which is usually the month.
+    const careful = text => new Set((text.replace(/(^|[.!?…]["”’']?\s+|\n\s*)(?!May\b)(\p{Lu})/gu, (all, before, letter) => before + letter.toLowerCase()).match(CAREFUL) || []));
+    const still = careful(post);
+    const before = findFlags(original);
+    return {
+      removed: places(removed, a), added: places(added, b), numbers,
+      careful: [...careful(original)].filter(word => !still.has(word)),
+      signs: findFlags(post).filter(id => !before.includes(id))
+    };
+  }
+
+  const api = { compareTexts, newClaim, extractClaims, notEnglish, splitSentences, findMatches, findFlags, keywords, claimStatus, searchLinks, webAddress, toMarkdown, toLinkData, fromLinkData, toBackup, fromBackup, reportsToAdd, RULES, RELATIONSHIPS, MAX_CLAIMS, MAX_MORE, MAX_LINK_DATA, MAX_BACKUP };
   if (isNode) module.exports = api;
   else root.ClaimLensEngine = api;
 })(typeof globalThis !== 'undefined' ? globalThis : this);

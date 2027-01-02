@@ -4,10 +4,13 @@ const vm = require('node:vm');
 const fs = require('node:fs');
 const path = require('node:path');
 const ClaimLensEngine = require('../engine.js');
+const ClaimLensPosts = require('../posts.js');
 
 // Run the actual page script with minimal DOM and storage stand-ins. The engine
 // is real; no browser dependency or external network is required by npm test.
-function loadApp({ writeFails = false, readFails = false, initialTheme = null, prefersDark = false, initialHash = '', protocol = 'https:' } = {}) {
+function loadApp({ writeFails = false, readFails = false, initialTheme = null, prefersDark = false, initialHash = '', protocol = 'https:', copyFails = false, confirms = true, posts = ClaimLensPosts } = {}) {
+  const questions = [];
+  const downloads = [];
   const elements = new Map();
   const storage = new Map();
   if (initialTheme !== null) storage.set('claimlens-local-theme', initialTheme);
@@ -43,8 +46,9 @@ function loadApp({ writeFails = false, readFails = false, initialTheme = null, p
         dispatchEvent(event) { this.listeners[event.type]?.({ target: this }); },
         querySelector: () => null,
         showModal() { this.open = true; },
-        close() { this.open = false; },
+        close() { this.open = false; this.listeners.close?.(); },
         focus() { document.activeElement = this; },
+        select() { this.selected = true; },
         scrollIntoView() {}
       });
     }
@@ -52,7 +56,7 @@ function loadApp({ writeFails = false, readFails = false, initialTheme = null, p
   }
   const document = {
     querySelector: element, getElementById: id => element('#' + id),
-    querySelectorAll: selector => selector === '.view' ? ['#home', '#report', '#history', '#about'].map(element) : [],
+    querySelectorAll: selector => selector === '.view' ? ['#home', '#report', '#compare', '#practice', '#history', '#about'].map(element) : [],
     body: element('body')
   };
   element('#home').classList.add('active-view');
@@ -61,7 +65,7 @@ function loadApp({ writeFails = false, readFails = false, initialTheme = null, p
     setItem(key, value) { if (writeFails) throw new Error('QuotaExceededError'); storage.set(key, value); }
   };
   const context = vm.createContext({
-    ClaimLensEngine, document, localStorage, location,
+    ClaimLensEngine, ClaimLensPosts: posts, document, localStorage, location,
     history,
     window: {
       scrollTo() {},
@@ -71,13 +75,14 @@ function loadApp({ writeFails = false, readFails = false, initialTheme = null, p
         addEventListener(name, handler) { if (name === 'change') mediaListener = handler; }
       })
     },
-    navigator: { clipboard: { async writeText(value) { copied.push(value); } } },
+    navigator: { clipboard: { async writeText(value) { if (copyFails) throw new Error('NotAllowedError'); copied.push(value); } } },
     FormData: class { constructor(form) { return form.fields; } },
-    clearTimeout() {}, setTimeout() {}, structuredClone, URL, Event
+    confirm(question) { questions.push(question); return confirms; },
+    downloads, Blob, clearTimeout() {}, setTimeout() {}, structuredClone, URL, Event
   });
   vm.runInContext(fs.readFileSync(path.join(__dirname, '../app.js'), 'utf8'), context);
   return {
-    element, document, storage, copied, location, historyEntries,
+    element, document, storage, copied, location, historyEntries, questions, downloads,
     evaluate: script => vm.runInContext(script, context),
     triggerColorSchemeChange: matches => mediaListener?.({ matches }),
     navigateToHash(hash) {
@@ -207,6 +212,135 @@ test('opening a report adds one history entry and hashchange opens the right pag
 
   app.navigateToHash('');
   assert.equal(app.element('#home').classList.contains('active-view'), true);
+});
+
+function compare(app, original, post) {
+  app.element('#originalText').value = original;
+  app.element('#postText').value = post;
+  app.element('#compareForm').listeners.submit({ preventDefault() {} });
+}
+
+test('the Compare page marks the differences and stores nothing', () => {
+  const app = loadApp({ initialHash: '#compare' });
+  assert.equal(app.element('#compare').classList.contains('active-view'), true);
+  compare(app, 'Tea may help some people <b>.', 'Tea helps everyone by 40% <img src=x>.');
+  const html = app.element('#compareOutput').innerHTML;
+  assert.match(html, /<del>may help some people &lt;b<\/del>/);
+  assert.match(html, /<ins>helps everyone by 40% &lt;img src=x<\/ins>/);
+  assert.match(html, /<li>40%<\/li>/);
+  assert.match(html, /<li>may<\/li><li>some<\/li>/);
+  assert.doesNotMatch(html, /<img|<b>/);
+  assert.equal(app.element('#compareResult').hidden, false);
+  assert.equal(app.document.activeElement, app.element('#compareResult h2'));
+  assert.equal(app.storage.size, 0);
+});
+
+test('comparing asks for a missing text and refuses one that is too long', () => {
+  const app = loadApp();
+  compare(app, 'Tea is hot.', ' ');
+  assert.equal(app.document.activeElement, app.element('#postText'));
+  assert.match(app.element('#toast').textContent, /both texts/);
+  compare(app, 'a'.repeat(5001), 'Tea is hot.');
+  assert.equal(app.document.activeElement, app.element('#originalText'));
+  assert.match(app.element('#toast').textContent, /5,000/);
+  assert.equal(app.element('#compareOutput').innerHTML, '');
+});
+
+const practice = app => app.element('#practiceRound').innerHTML;
+const pressPractice = (app, action) => app.element('#practiceRound').listeners.click({ target: { closest: () => ({ dataset: { action } }) } });
+const answerPost = (app, signs) => !signs.length ? pressPractice(app, 'nothing') : app.element('#practiceRound').listeners.submit({ preventDefault() {}, target: { fields: signs.map(id => ['sign', id]) } });
+const shownPost = app => ClaimLensPosts.find(post => practice(app).includes(post.replaceAll("'", '&#39;')));
+
+// Plays one round with the answers that pick(signs) returns, and returns the posts that were shown.
+function playRound(app, pick) {
+  const shown = [];
+  pressPractice(app, 'start-round');
+  while (!practice(app).includes('Round finished')) {
+    const post = shownPost(app);
+    shown.push(post);
+    answerPost(app, pick(ClaimLensEngine.findFlags(post)));
+    pressPractice(app, 'next-post');
+  }
+  return shown;
+}
+
+test('a practice round shows six posts, one of them without signs, and the next round shows the others', () => {
+  const app = loadApp({ initialHash: '#practice' });
+  assert.equal(app.element('#practice').classList.contains('active-view'), true);
+  const rounds = [playRound(app, signs => signs), playRound(app, signs => signs)];
+  for (const shown of rounds) {
+    assert.equal(shown.length, 6);
+    assert.equal(shown.filter(post => !ClaimLensEngine.findFlags(post).length).length, 1);
+  }
+  assert.equal(new Set(rounds.flat()).size, ClaimLensPosts.length);
+  assert.equal(new Set(playRound(app, signs => signs)).size, 6);
+});
+
+test('no post comes twice in a round when the posts do not divide evenly', () => {
+  const app = loadApp({ posts: ClaimLensPosts.slice(3) });
+  for (let i = 0; i < 20; i++) assert.equal(new Set(playRound(app, () => [])).size, 6);
+});
+
+test('the answer marks the words and says which signs were spotted, missed or not found', () => {
+  const app = loadApp();
+  app.evaluate("round = { posts: ['Experts say the old mill is completely safe.', 'Bring a coat.'], step: 0, picked: null, points: 0, total: 0 }; showPractice()");
+  assert.equal(app.document.activeElement, app.element('#practiceRound h2'));
+  assert.doesNotMatch(practice(app), /<mark>|Which study/);
+
+  answerPost(app, ['absolute', 'date']);
+  assert.equal(app.document.activeElement, app.element('#practiceRound h3'));
+  assert.match(practice(app), /You spotted 1 of 2 signs/);
+  assert.match(practice(app), /<mark>Experts say<sup aria-hidden="true">1<\/sup><\/mark>/);
+  assert.match(practice(app), /Unnamed source <small>You missed it<\/small><\/strong><span>Which study or expert is this\?/);
+  assert.match(practice(app), /Absolute wording <small>You spotted it/);
+  assert.match(practice(app), /You also ticked <strong>Date<\/strong>/);
+  assert.match(practice(app), /does not prove the post false/);
+
+  pressPractice(app, 'next-post');
+  answerPost(app, []);
+  assert.match(practice(app), /Right, ClaimLens found no warning signs either/);
+  assert.match(practice(app), /is not proven true/);
+  pressPractice(app, 'next-post');
+  // One sign spotted and one extra tick is 0 of 2, and the post without signs is 1 of 1.
+  assert.match(practice(app), /1 of 3 points \(33%\)/);
+});
+
+test('checking without a tick asks for one or for "Nothing stands out"', () => {
+  const app = loadApp();
+  pressPractice(app, 'start-round');
+  const before = practice(app);
+  app.element('#practiceRound').listeners.submit({ preventDefault() {}, target: { fields: [] } });
+  assert.equal(practice(app), before);
+  assert.match(app.element('#toast').textContent, /Nothing stands out/);
+  assert.match(before, /data-action="nothing">Nothing stands out</);
+});
+
+test('ticking everything or nothing does not win, and only the best score is stored', () => {
+  const app = loadApp();
+  const everything = ClaimLensEngine.RULES.map(rule => rule.id);
+  playRound(app, () => everything);
+  assert.match(practice(app), /You got 0 of \d+ points \(0%\)/);
+  playRound(app, signs => signs);
+  assert.match(practice(app), /\(100%\).*\s.*best score so far/);
+  playRound(app, () => []);
+  assert.match(practice(app), /You got 1 of \d+ points.*\s.*Your best score is 100%/);
+  assert.deepEqual([...app.storage], [['claimlens-local-practice-best', '100']]);
+});
+
+test('practice works without storage and ignores a damaged best score', () => {
+  const blocked = loadApp({ writeFails: true, readFails: true });
+  playRound(blocked, signs => signs);
+  assert.match(practice(blocked), /\(100%\).*\s.*this score is not saved/);
+
+  const app = loadApp();
+  for (const saved of ['101', '-1', '', '<b>']) {
+    app.storage.set('claimlens-local-practice-best', saved);
+    app.evaluate('renderPractice()');
+    assert.doesNotMatch(practice(app), /best score/);
+  }
+  app.storage.set('claimlens-local-practice-best', '64');
+  app.evaluate('renderPractice()');
+  assert.match(practice(app), /Your best score is 64%/);
 });
 
 test('missing report hash falls back to home and shows a clear message', () => {
@@ -386,6 +520,70 @@ function openEditor(app, index = 0) {
 function saveEdit(app) {
   app.element('#editForm').listeners.submit({ preventDefault() {} });
 }
+
+const numbered = count => Array.from({ length: count }, (_, i) => `The town built library number ${i + 1}.`).join(' ');
+function openLongText(app, count) {
+  app.element('#claimInput').value = numbered(count);
+  app.element('#analyzeBtn').listeners.click();
+}
+function addMore(app, index) {
+  app.element('#moreList').listeners.click({ target: { closest: () => ({ dataset: { more: String(index) } }) } });
+}
+
+test('sentences left out of a long text are listed and can be added', () => {
+  const app = loadApp();
+  openLongText(app, 10);
+  const section = app.element('#moreSentences');
+  assert.equal(section.hidden, false);
+  assert.equal(app.element('#moreSentences summary').textContent, '2 more sentences');
+  assert.match(app.element('#moreList').innerHTML, /library number 9<.*library number 10</s);
+  assert.match(app.element('#reportNotes').innerHTML, /2 more sentences are not in the report/);
+
+  addMore(app, 0);
+  assert.equal(app.document.activeElement, app.element('#add-more-0'));
+  assert.match(app.element('#reportNotes').innerHTML, /1 more sentence is not in the report/);
+  const [saved] = JSON.parse(app.storage.get('claimlens-local-history'));
+  assert.equal(saved.claims.length, 9);
+  assert.deepEqual(saved.claims[8], extractOne('The town built library number 9.'));
+  assert.deepEqual(saved.more, ['The town built library number 10']);
+  assert.equal(saved.skipped, 1);
+
+  addMore(app, 0);
+  assert.equal(section.hidden, true);
+  assert.equal(app.document.activeElement, app.element('[data-claim="9"] h3'));
+  assert.doesNotMatch(app.element('#reportNotes').innerHTML, /long text/);
+});
+
+function extractOne(text) { return JSON.parse(JSON.stringify(ClaimLensEngine.extractClaims(text).claims[0])); }
+
+test('a very long text keeps 100 of the sentences left out and says so', () => {
+  const app = loadApp();
+  openLongText(app, 120);
+  assert.match(app.element('#reportNotes').innerHTML, /112 more sentences are not in the report.*Only the first 100/);
+  assert.equal(JSON.parse(app.storage.get('claimlens-local-history'))[0].more.length, 100);
+});
+
+test('sentences left out are shown as text and are not put in a report link', () => {
+  const app = loadApp();
+  openLongText(app, 8);
+  app.element('#claimInput').value = numbered(8) + ' The sign <img src=x> fell on Main Street.';
+  app.element('#analyzeBtn').listeners.click();
+  assert.doesNotMatch(app.element('#moreList').innerHTML + app.element('#claimsList').innerHTML, /<img/);
+  const report = app.evaluate('current');
+  assert.equal(report.more.length, 1);
+  assert.equal('more' in ClaimLensEngine.fromLinkData(ClaimLensEngine.toLinkData(report)), false);
+});
+
+test('a long report saved before the list existed still opens with the old advice', () => {
+  const app = loadApp();
+  openLongText(app, 10);
+  const key = 'claimlens-local-history';
+  const [{ more, ...old }] = JSON.parse(app.storage.get(key));
+  app.storage.set(key, JSON.stringify([{ ...old, id: 'old1' }]));
+  app.navigateToHash('#report=old1');
+  assert.equal(app.element('#moreSentences').hidden, true);
+  assert.match(app.element('#reportNotes').innerHTML, /2 more sentences are not in the report\. Paste it in parts/);
+});
 
 test('editing a claim refreshes the checks, search and saved report while keeping its sources', async () => {
   const app = loadApp();
@@ -573,4 +771,306 @@ test('edited and split claims export their current text and only their own sourc
   const button = { dataset: { action: 'copy-image-description' }, closest: () => ({ dataset: { claim: '1' } }) };
   await later.element('#claimsList').listeners.click({ target: { closest: () => button } });
   assert.equal(later.copied[0], secondDescription);
+});
+
+const HISTORY = 'claimlens-local-history';
+
+// Makes a report with one source and returns the app and the hash of its link.
+async function shareReport(options) {
+  const app = loadApp(options);
+  app.element('#claimInput').value = example;
+  app.element('#sourceUrl').value = 'https://posts.example/1';
+  app.element('#analyzeBtn').listeners.click();
+  submitSource(app);
+  app.element('#shareBtn').listeners.click();
+  assert.equal(app.element('#shareDialog').open, true);
+  assert.deepEqual(app.copied, []);
+  await app.element('#shareForm').listeners.submit({ preventDefault() {} });
+  return { app, hash: new URL(app.element('#shareLink').value).hash };
+}
+
+function saveShared(app) {
+  app.element('#reportNotes').listeners.click({ target: { closest: selector => selector === '#saveShared' } });
+}
+
+test('a copied link opens the same report in another browser without saving it', async () => {
+  const { app: sender, hash } = await shareReport();
+  assert.deepEqual(sender.copied, ['https://claims.example/app/' + hash]);
+  assert.equal(sender.element('#shareDialog').open, false);
+  assert.equal(sender.element('#longLink').hidden, true);
+
+  const reader = loadApp({ initialHash: hash });
+  assert.equal(reader.element('#report').classList.contains('active-view'), true);
+  // The image description differs on purpose: it says whose report it is.
+  const shown = (app, id) => (app.element(id).innerHTML + app.element(id).textContent).replace(/<textarea[\s\S]*?<\/textarea>/g, '');
+  for (const id of ['#claimsList', '#reportDate', '#supportedCount', '#sourcedCount']) {
+    assert.equal(shown(reader, id), shown(sender, id));
+  }
+  assert.equal(reader.element('#report h2').textContent, "Someone else's report");
+  assert.match(reader.element('#reportNotes').innerHTML, /person who made this link/);
+  assert.match(reader.element('#reportNotes').innerHTML, /https:\/\/posts\.example\/1/);
+  assert.equal(sender.element('#report h2').textContent, 'Your report');
+  assert.equal(reader.storage.size, 0);
+});
+
+test('a shared report is stored only after Save a copy, and stays marked', async () => {
+  const { hash } = await shareReport();
+  const app = loadApp({ initialHash: hash });
+  submitSource(app);
+  assert.equal(app.storage.size, 0);
+
+  // Looking at another page and coming back keeps the added source.
+  app.navigateToHash('#about');
+  app.navigateToHash(hash);
+  assert.match(app.element('#claimsList').innerHTML, /Sources \(2\)/);
+
+  saveShared(app);
+  const [saved] = JSON.parse(app.storage.get(HISTORY));
+  assert.equal(saved.claims[0].evidence.length, 2);
+  assert.equal(saved.unsavedLink, undefined);
+  assert.equal(app.location.hash, '#report=' + saved.id);
+  assert.equal(app.element('#report h2').textContent, "Someone else's report");
+  assert.doesNotMatch(app.element('#reportNotes').innerHTML, /saveShared/);
+
+  submitSource(app);
+  assert.equal(JSON.parse(app.storage.get(HISTORY))[0].claims[0].evidence.length, 3);
+});
+
+test('no change to a shared report is stored before Save a copy', async () => {
+  const { hash } = await shareReport();
+  const app = loadApp({ initialHash: hash });
+  const click = action => {
+    const button = { dataset: { action, source: '0' }, focus() {}, closest: () => ({ dataset: { claim: '0' } }) };
+    app.element('#claimsList').listeners.click({ target: { closest: () => button } });
+  };
+  submitSource(app);
+  click('remove-source');
+  click('toggle-opinion');
+  click('toggle-opinion');
+  app.element('#claimsList').listeners.input({
+    target: { value: 'library rooms', matches: () => true, closest: () => ({ dataset: { claim: '0' }, querySelector: () => ({}) }) }
+  });
+  click('edit-claim');
+  app.element('#firstClaim').value = 'The library opened two rooms.';
+  app.element('#secondClaim').disabled = true;
+  app.element('#editForm').listeners.submit({ preventDefault() {} });
+  assert.match(app.element('#claimsList').innerHTML, /The library opened/);
+  assert.equal(app.storage.size, 0);
+
+  saveShared(app);
+  const [saved] = JSON.parse(app.storage.get(HISTORY));
+  assert.equal(saved.claims[0].text, 'The library opened two rooms.');
+});
+
+test('a saved copy gets its own id and leaves the original in History', async () => {
+  const { app, hash } = await shareReport();
+  const [original] = JSON.parse(app.storage.get(HISTORY));
+  // Even a link made by hand can't choose the id.
+  const data = JSON.parse(Buffer.from(hash.slice('#shared='.length), 'base64url'));
+  const forged = '#shared=' + Buffer.from(JSON.stringify({ ...data, id: original.id })).toString('base64url');
+  await new Promise(resolve => setTimeout(resolve, 2));
+  app.navigateToHash(forged);
+  saveShared(app);
+  const reports = JSON.parse(app.storage.get(HISTORY));
+  assert.equal(reports.length, 2);
+  assert.notEqual(reports[0].id, original.id);
+  assert.deepEqual(reports[1], original);
+});
+
+test("a copied report and an image description say that it is someone else's", async () => {
+  const { app: sender, hash } = await shareReport();
+  const app = loadApp({ initialHash: hash });
+  for (const [page, expected] of [[sender, false], [app, true]]) {
+    await page.element('#copyBtn').listeners.click();
+    assert.equal(/someone else's report/.test(page.copied.at(-1)), expected);
+    assert.equal(/SOMEONE ELSE’S REPORT/.test(page.evaluate('imageDescription(current.claims[0], current.isDemo)')), expected);
+  }
+});
+
+test('a shared report can be saved again after storage was full', async () => {
+  const { hash } = await shareReport();
+  const app = loadApp({ initialHash: hash, writeFails: true });
+  saveShared(app);
+  assert.match(app.element('#toast').textContent, /not saved/i);
+  assert.match(app.element('#reportNotes').innerHTML, /saveShared/);
+  assert.equal(app.location.hash, hash);
+});
+
+test('a damaged report link shows a message on the home page', async () => {
+  const { hash } = await shareReport();
+  for (const bad of ['#shared=', '#shared=%%%', hash.slice(0, -20)]) {
+    const app = loadApp({ initialHash: bad });
+    assert.equal(app.element('#home').classList.contains('active-view'), true);
+    assert.match(app.element('#toast').textContent, /damaged/);
+    assert.deepEqual(app.historyEntries, ['#home']);
+  }
+});
+
+test('the link stays in the dialog when the browser blocks copying', async () => {
+  const { app } = await shareReport({ copyFails: true });
+  assert.equal(app.element('#shareDialog').open, true);
+  assert.equal(app.element('#shareError').hidden, false);
+  assert.equal(app.element('#shareLink').selected, true);
+  app.element('#cancelShare').listeners.click();
+  assert.equal(app.element('#shareError').hidden, true);
+});
+
+test('a long link gets a warning, and a report that does not fit points to Copy report', () => {
+  const words = count => `The library opened ${'very '.repeat(count)}big rooms in 2026.`;
+  const long = loadApp();
+  long.element('#claimInput').value = words(400);
+  long.element('#analyzeBtn').listeners.click();
+  long.element('#shareBtn').listeners.click();
+  assert.equal(long.element('#longLink').hidden, false);
+  assert.match(long.element('#longLink').textContent, /Some apps cut long links/);
+
+  const tooLong = loadApp();
+  tooLong.element('#claimInput').value = words(6000);
+  tooLong.element('#analyzeBtn').listeners.click();
+  tooLong.element('#shareBtn').listeners.click();
+  assert.notEqual(tooLong.element('#shareDialog').open, true);
+  assert.match(tooLong.element('#toast').textContent, /Copy report/);
+});
+
+// Saves the given texts as reports, the last one on top, like a reader would.
+function appWithReports(texts, options) {
+  const app = loadApp(options);
+  app.evaluate('downloadFile = (blob, name) => downloads.push({ blob, name })');
+  app.evaluate('Date.now = (now => () => now++)(Date.now())');
+  for (const text of texts) {
+    app.element('#claimInput').value = text;
+    app.element('#analyzeBtn').listeners.click();
+  }
+  app.navigateToHash('#history');
+  return app;
+}
+
+const roomsText = number => `The library opened ${number} rooms in 2026.`;
+const numbers = (from, to) => Array.from({ length: to - from + 1 }, (_, i) => roomsText(from + i));
+const savedTitles = app => JSON.parse(app.storage.get(HISTORY) || '[]').map(report => report.title);
+
+async function backupFrom(app) {
+  app.element('#backupBtn').listeners.click();
+  const { blob, name } = app.downloads.at(-1);
+  assert.match(name, /^claimlens-backup-\d{4}-\d\d-\d\d\.json$/);
+  return blob;
+}
+
+async function restore(app, file) {
+  const input = app.element('#backupFile');
+  input.files = [file];
+  input.value = 'chosen';
+  await input.listeners.change({ target: input });
+  assert.equal(input.value, '');
+  return app.element('#restoreNote').textContent;
+}
+
+test('a backup brings the same reports to another browser, and a second time adds nothing', async () => {
+  const sender = appWithReports([example, roomsText(1)]);
+  sender.evaluate('openReport(loadHistory()[1])');
+  submitSource(sender, { title: 'Library news', url: 'https://news.example/1', relationship: 'supports', excerpt: 'It opened <today>' });
+  sender.navigateToHash('#history');
+  const file = await backupFrom(sender);
+
+  const reader = appWithReports([]);
+  assert.equal(reader.element('#backupBtn').hidden, true);
+  assert.equal(await restore(reader, file), '2 reports restored.');
+  assert.deepEqual(JSON.parse(reader.storage.get(HISTORY)), JSON.parse(sender.storage.get(HISTORY)));
+  assert.equal(reader.element('#historyList').innerHTML, sender.element('#historyList').innerHTML);
+  assert.equal(reader.element('#backupBtn').hidden, false);
+  assert.equal(await restore(reader, file), 'Every report in this backup is already in your History.');
+  assert.equal(savedTitles(reader).length, 2);
+  assert.deepEqual(reader.questions, []);
+});
+
+test('sentences left out of a long text can still be added after a restore', async () => {
+  const sender = appWithReports([numbers(1, 10).join(' ')]);
+  const app = appWithReports([]);
+  assert.equal(await restore(app, await backupFrom(sender)), '1 report restored.');
+  app.evaluate('openReport(loadHistory()[0])');
+  assert.equal(app.element('#moreList').innerHTML, sender.element('#moreList').innerHTML);
+  assert.match(app.element('#moreList').innerHTML, /opened 9 rooms/);
+  app.element('#moreList').listeners.click({ target: { closest: () => ({ dataset: { more: '0' } }) } });
+  const [report] = JSON.parse(app.storage.get(HISTORY));
+  assert.deepEqual([report.claims.length, report.more.length, report.skipped], [9, 1, 1]);
+});
+
+test('restoring keeps a report that was changed after the backup, next to the older version', async () => {
+  const app = appWithReports([example, roomsText(1)]);
+  const file = await backupFrom(app);
+  app.evaluate('openReport(loadHistory()[0])');
+  submitSource(app);
+  const before = JSON.parse(app.storage.get(HISTORY));
+  assert.equal(await restore(app, file), '1 report restored. 1 already in your History.');
+  const after = JSON.parse(app.storage.get(HISTORY));
+  assert.deepEqual(after.slice(0, 2), before);
+  assert.equal(after[2].title, before[0].title);
+  assert.equal(after[2].claims[0].evidence.length, 0);
+  assert.notEqual(after[2].id, before[0].id);
+});
+
+test('when a backup does not fit, the page asks first and never removes a report', async () => {
+  const file = await backupFrom(appWithReports(numbers(1, 7)));
+  for (const confirms of [false, true]) {
+    const app = appWithReports(numbers(11, 19), { confirms });
+    const before = savedTitles(app);
+    const note = await restore(app, file);
+    assert.deepEqual(app.questions, ['There is room for 3 reports, and this backup has 7 that are not in your History. Restore the 3 most recent? The reports you have now stay.']);
+    assert.equal(note, confirms ? '3 reports restored. 4 did not fit.' : 'Nothing was restored.');
+    assert.deepEqual(savedTitles(app), confirms ? [...before, roomsText(7), roomsText(6), roomsText(5)] : before);
+  }
+
+  const last = appWithReports(numbers(11, 21));
+  assert.equal(await restore(last, file), '1 report restored. 6 did not fit.');
+  assert.match(last.questions[0], /room for 1 report, .* Restore the most recent one\?/);
+
+  const full = appWithReports(numbers(11, 22));
+  const before = savedTitles(full);
+  assert.match(await restore(full, file), /^Your History is full, so nothing was restored\. It keeps 12 reports\./);
+  assert.deepEqual(savedTitles(full), before);
+  assert.deepEqual(full.questions, []);
+});
+
+test('a damaged, large or unreadable file shows a message and changes nothing', async () => {
+  const file = await backupFrom(appWithReports([roomsText(1)]));
+  const app = appWithReports([example]);
+  const before = app.storage.get(HISTORY);
+  let wasRead = false;
+  const files = {
+    cut: file.slice(0, -20),
+    'not a backup': new Blob(['{"reports":[]}']),
+    large: { size: ClaimLensEngine.MAX_BACKUP + 1, async arrayBuffer() { wasRead = true; return file.arrayBuffer(); } },
+    unreadable: { size: 5, async arrayBuffer() { throw new Error('NotReadableError'); } }
+  };
+  for (const [name, bad] of Object.entries(files)) {
+    assert.match(await restore(app, bad), /damaged, too large or not a ClaimLens backup\. Nothing was restored/, name);
+    assert.equal(app.storage.get(HISTORY), before, name);
+  }
+  assert.equal(wasRead, false);
+});
+
+test('a backup made by hand can add no script, address or HTML to the page', async () => {
+  const data = JSON.parse(await (await backupFrom(appWithReports([example]))).text());
+  Object.assign(data.reports[0], { title: '<img src=x onerror=alert(1)>', sourceUrl: 'javascript:alert(1)' });
+  data.reports[0].more = ['<img src=x onerror=alert(2)> was left out.'];
+  data.reports[0].claims[0].text = 'The <script>alert(1)</script> library opened.';
+  data.reports[0].claims[0].evidence = [{ title: '<b>Study</b>', url: 'javascript:alert(1)', relationship: 'supports', excerpt: '<i>x</i>' }];
+  const app = appWithReports([]);
+  assert.equal(await restore(app, new Blob([JSON.stringify(data)])), '1 report restored.');
+  app.evaluate('openReport(loadHistory()[0])');
+  const html = ['#historyList', '#claimsList', '#moreList', '#reportNotes'].map(id => app.element(id).innerHTML).join('');
+  assert.doesNotMatch(html, /<(?:img|script|b|i)\b|javascript:/);
+  assert.match(html, /&lt;img src=x/);
+});
+
+test('restoring says so when storage is full, and closing the file dialog does nothing', async () => {
+  const file = await backupFrom(appWithReports([roomsText(1)]));
+  const app = appWithReports([], { writeFails: true });
+  assert.equal(await restore(app, file), 'Your browser storage is full or blocked. Nothing was restored.');
+  const input = app.element('#backupFile');
+  input.files = [];
+  await input.listeners.change({ target: input });
+  assert.equal(app.element('#restoreNote').textContent, 'Your browser storage is full or blocked. Nothing was restored.');
+  app.navigateToHash('#history');
+  assert.equal(app.element('#restoreNote').textContent, '');
 });

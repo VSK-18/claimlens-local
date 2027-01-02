@@ -446,11 +446,12 @@ test('ignores navigation prompts without dropping claims about reader activity',
 test('ignores bylines, photo credits and publication dates without dropping claims that start like them', () => {
   const credits = [
     'By John Smith | Dec 30, 2026', 'By Jane Doe, Staff Writer', 'By José de la Cruz and Mary-Jane O’Neil', 'By John Smith, Jane Doe and Ann Lee, senior health reporter',
-    'Photo: John Smith/AP', 'Image: Getty Images', 'Photo credit: Jane Doe via Reuters',
+    'Photo: John Smith/AP', 'Image: Getty Images', 'Photo credit: Jane Doe via Reuters', 'Photo: AFP via Getty Images', 'Video credit: Jane Doe',
     'Published December 30, 2026', 'Last updated: 30 Dec 2026, 10:15 GMT'
   ];
   const facts = [
     'By 2030 the city will ban cars', 'By Monday the city had banned cars', 'By January 2027 the bridge will close', 'By Friday, Paris had banned cars', 'By Friday Paris Banned Cars',
+    'Video: Mayor Bans Cars', 'Photo: Bridge Collapses After Storm', 'Image: Mayor Sues Reuters', 'By Banning Cars, Paris Cut Smog',
     'Photo editing changes how people see news', 'Photo: The bridge collapsed after the storm',
     'Published December 30, 2026, the report says crime fell', 'Published studies link coffee to better sleep'
   ];
